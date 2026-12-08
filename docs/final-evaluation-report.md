@@ -1,5 +1,13 @@
-
 # Aptos P1 — Omnichannel Inventory Reservation & Allocation
+
+> [!IMPORTANT]
+> ## **LEVEL 1 (L1) IMPLEMENTATION UPDATE**
+>
+> **Core L1 flows are implemented and the local regression suite passes.** Reservation holds expire after five minutes; checkout success confirms stock and creates one order; an explicit payment decline compensates the reservation once; and write requests persist idempotency records.
+>
+> **Latest full local run: 60 passed, 10 skipped.** The suite used SQLite. **PostgreSQL row-lock concurrency and live two-replica checks are still pending** because Docker Engine was unavailable, so cross-replica zero-overselling has not been verified.
+>
+> **L1 branch:** [`feature/l1-reservation-checkout`](https://github.com/Kvvvvvvvvv/Aptos-challenge-p1/tree/feature/l1-reservation-checkout). This update must be merged before it appears on `main`.
 
 ## Project Overview
 
@@ -69,10 +77,10 @@ The project includes automated backend tests covering inventory operations, rese
 
 | Metric | Result |
 |---|---:|
-| Tests Passed | 59 |
+| Tests Passed | 60 |
 | Tests Skipped | 10 |
-| Total Tests | 69 |
-| Execution Time | 3.61 seconds |
+| Total Tests | 70 |
+| Execution Time | 6.61 seconds |
 | Django System Check | Passed |
 | Migration Consistency Check | Passed |
 | OpenAPI Schema Validation | Passed |
