@@ -13,6 +13,7 @@ class ReservationAuditEvent(models.Model):
         EXPIRED = "RESERVATION_EXPIRED", "Reservation expired"
         CHECKOUT_PENDING = "RESERVATION_CHECKOUT_PENDING", "Reservation transferred to checkout"
         CONFIRMED = "RESERVATION_CONFIRMED", "Reservation confirmed"
+        COMPENSATED = "RESERVATION_COMPENSATED", "Reservation compensated"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     reservation = models.ForeignKey(

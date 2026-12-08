@@ -10,6 +10,7 @@ app.conf.task_default_queue = "default"
 app.conf.task_queues = None  # Define named queues as task modules are introduced.
 app.conf.task_routes = {
     "apps.reservations.tasks.requeue_stale_pending_reservations": {"queue": "recovery"},
+    "apps.checkout.tasks.recover_checkout_sagas": {"queue": "recovery"},
 }
 app.conf.beat_schedule = {
     "publish-database-outbox": {
@@ -22,6 +23,10 @@ app.conf.beat_schedule = {
     },
     "requeue-stale-pending-reservations": {
         "task": "apps.reservations.tasks.requeue_stale_pending_reservations",
+        "schedule": 15.0,
+    },
+    "recover-checkout-sagas": {
+        "task": "apps.checkout.tasks.recover_checkout_sagas",
         "schedule": 15.0,
     },
 }

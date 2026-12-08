@@ -1,40 +1,32 @@
 # API design
 
-This document describes the implemented Phase 1–2 inventory and reservation API. Checkout, orders, payments, and allocation endpoints are future work. JSON timestamps are timezone-aware ISO-8601 values; quantities are positive integers.
+This document describes the implemented inventory, reservation, and checkout APIs. Timestamps are timezone-aware ISO-8601 values. Quantities are positive integers.
 
 ## Shared write rules
 
-- `POST` endpoints require an `Idempotency-Key` with 1–255 characters.
-- The persistent key scope is client ID, HTTP method, request path, and key. `X-Client-ID` identifies anonymous assessment clients; without it the scope is `anonymous`.
-- The server hashes canonical JSON. Same key and same request replay the saved response; same scoped key with a different request returns `409 Conflict`.
-- PostgreSQL uniqueness and row locks arbitrate requests across replicas. Redis is only the Celery broker.
-- Errors use `{ "error": { "code": "...", "message": "...", "request_id": "...", "details": {} } }` where applicable. Validation failures before an operation is accepted do not leave an incomplete idempotency record.
+- Every `POST` endpoint requires `Idempotency-Key` with 1–255 characters.
+- Persistent request scope includes client ID, method, path, and key. Anonymous assessment clients should send `X-Client-ID`; checkout uses that value to verify the reservation's `customer_id`.
+- Canonical request hashes replay the saved response for a matching key and return `409` if the same scoped key is reused with a different request.
+- PostgreSQL uniqueness and row locks arbitrate operations across replicas. Redis is only the Celery broker.
+- Errors use `{ "error": { "code": "...", "message": "...", "request_id": "...", "details": {} } }` where applicable.
 
-## Readiness
+## Readiness and inventory
 
 ### `GET /health/`
 
-Returns `200` only when PostgreSQL and the Redis broker can be reached. Dependency failure returns `503` with the unavailable dependency identified.
+Returns `200` only when PostgreSQL and the Redis broker can be reached. Dependency failure returns `503`.
 
-## Inventory reads
+### `GET /api/inventory/` and `GET /api/inventory/{id}/`
 
-### `GET /api/inventory/`
+Return stock rows and node/SKU labels. The list accepts `sku_code` and `fulfilment_node_code` filters. `available_qty` includes protected safety stock and is not wholly reservable.
 
-Returns inventory rows with node and SKU labels. Optional filters: `sku_code`, `fulfilment_node_code`.
-
-### `GET /api/inventory/{id}/`
-
-Returns one inventory row or `404`. Inventory counters include the protected safety-stock quantity; clients must not interpret all `available_qty` as reservable.
-
-## Reservation creation
+## Reservations
 
 ### `POST /api/reservations/`
 
-Creates a durable `PENDING` reservation and outbox work item. The worker atomically allocates all requested lines across active nodes or changes the reservation to `REJECTED`. On success, it activates a five-minute hold. The documented async `202` workflow is retained so the saved response remains stable while the resource advances.
+Creates a durable `PENDING` reservation and outbox work item. A worker holds all requested quantities across active nodes or rejects the whole reservation; success activates a five-minute hold.
 
-Headers: `Idempotency-Key: <key>`; optional `X-Client-ID: <client>`.
-
-Request:
+Headers: `Idempotency-Key`; optional `X-Client-ID`.
 
 ```json
 {
@@ -47,9 +39,7 @@ Request:
 }
 ```
 
-`customer_id` and nonempty `items` are required. Duplicate SKU lines are consolidated before hashing and persistence. `fulfilment_preferences` may be omitted; if `node_ids` is supplied, each must identify a unique active node. Unknown/inactive SKU or node returns `422`; malformed data or missing idempotency key returns `400`.
-
-Success: `202 Accepted`:
+Returns `202 Accepted` with a stable response:
 
 ```json
 {
@@ -59,61 +49,49 @@ Success: `202 Accepted`:
 }
 ```
 
-The initial response has no expiry or allocation because no stock has been held yet. A matching retry receives the original 202 response even after the worker completes. Insufficient stock is an asynchronous terminal `REJECTED` state with `failure_code=INSUFFICIENT_STOCK`; there is no partial hold. Same scoped key with a different canonical request returns `409`.
+Duplicate SKU lines are consolidated. Invalid SKU/node returns `422`; malformed data or missing idempotency key returns `400`. Insufficient stock becomes `REJECTED`; no partial stock is held.
 
-## Reservation reads and listing
+### `GET /api/reservations/{id}/` and `GET /api/reservations/`
 
-### `GET /api/reservations/{id}/`
-
-Returns `200` or `404`. Example after activation:
-
-```json
-{
-  "id": "c2211ff4-5d7d-4a13-93d0-ea20bdf41352",
-  "customer_id": "customer-123",
-  "status": "ACTIVE",
-  "created_at": "2026-12-08T12:00:00Z",
-  "held_at": "2026-12-08T12:00:02Z",
-  "expires_at": "2026-12-08T12:05:02Z",
-  "remaining_hold_seconds": 298,
-  "items": [
-    {
-      "sku_code": "SKU-001",
-      "quantity": 2,
-      "allocations": [
-        { "fulfilment_node_id": 12, "fulfilment_node_code": "WH-001", "quantity": 2 }
-      ]
-    }
-  ]
-}
-```
-
-`remaining_hold_seconds` is `null` outside `ACTIVE`; it is computed against the database clock for an active hold. The stored status remains `ACTIVE` until the expiry transaction commits.
-
-### `GET /api/reservations/`
-
-Returns a page with `count`, `next`, `previous`, and `results`. Filters: `status`, `customer_id`, `created_after`, and `created_before` (ISO date or ISO-8601 datetime). Ordering values: `created_at`, `-created_at`, `expires_at`, `-expires_at`, `status`, `-status`. Default page size is 25; `page_size` is capped at 100. Invalid filters return `400`.
-
-## Cancellation
+Detail returns customer, status, requested lines, allocations, timestamps, and remaining hold seconds while `ACTIVE`. Listing is paginated (25 by default, maximum 100) and accepts `status`, `customer_id`, `created_after`, `created_before`, and ordering (`created_at`, `-created_at`, `expires_at`, `-expires_at`, `status`, `-status`).
 
 ### `POST /api/reservations/{id}/cancel/`
 
-Requires `Idempotency-Key`. It accepts an empty JSON object or no body. The reservation row is locked; only an unexpired `ACTIVE` reservation can be cancelled. The inventory service releases all allocations, writes unique movement records, changes the state to `CANCELLED`, and records an audit event in one transaction. A repeated same-key request replays the saved result; a new key against an already cancelled reservation returns the same `CANCELLED` state without another stock release.
+Requires `Idempotency-Key`; accepts an empty JSON object or no body. Only an unexpired `ACTIVE` reservation can be cancelled. Release movements, stock counters, and `CANCELLED` state commit atomically. It returns `410` for expired reservations and `409` for other non-cancellable states.
 
-Success: `200 OK`:
+## Checkout
+
+### `POST /api/checkout/`
+
+Requires `Idempotency-Key` and `X-Client-ID` matching the reservation's `customer_id` (or an authenticated user's ID matching it). It validates an unexpired `ACTIVE` reservation, then atomically moves it to `CHECKOUT_PENDING`, creates a saga and payment intent, stores the stable `202` response, and writes an outbox task.
 
 ```json
-{ "id": "c2211ff4-5d7d-4a13-93d0-ea20bdf41352", "status": "CANCELLED" }
+{ "reservation_id": "c2211ff4-5d7d-4a13-93d0-ea20bdf41352" }
 ```
 
-Expired reservations return `410 RESERVATION_EXPIRED`; pending, checkout-owned, confirmed, or otherwise non-cancellable reservations return `409 RESERVATION_NOT_CANCELLABLE`; missing reservations return `404`.
+```json
+{
+  "checkout_id": "6a03f7c4-9ee8-4b2e-8eaa-b171a14af936",
+  "reservation_id": "c2211ff4-5d7d-4a13-93d0-ea20bdf41352",
+  "status": "STARTED",
+  "status_url": "/api/checkout/6a03f7c4-9ee8-4b2e-8eaa-b171a14af936/"
+}
+```
 
-## Lifecycle and worker behavior
+The reservation has one saga maximum, enforced by a unique one-to-one relation. A different idempotency key cannot start a second saga and returns `409`. Ownership mismatch returns `403`; expired reservations return `410`; inactive reservations return `409`. A reservation with multiple currencies is rejected. The amount is calculated from the immutable reservation item price snapshots (`unit_price_minor × requested_quantity`) and stored as a decimal amount.
 
-Implemented transitions are `PENDING → ACTIVE`, `PENDING → REJECTED`, `ACTIVE → CANCELLED`, `ACTIVE → EXPIRED`, and `ACTIVE → CHECKOUT_PENDING`. The latter is a service-layer ownership transition only; no checkout API or payment work exists yet. `CHECKOUT_PENDING` is not selected by the expiry worker.
+### `GET /api/checkout/{checkout_id}/`
 
-Celery Beat dispatches PostgreSQL outbox events every two seconds and scans due `ACTIVE` reservations every five seconds. Expiry workers use `FOR UPDATE SKIP LOCKED`; the release service rechecks current status and `expires_at <= database_now` before changing inventory. Task delivery is retryable and movement keys make repeat execution harmless.
+Requires the matching `X-Client-ID` or authenticated user identity. It returns checkout ID, reservation ID, saga status, payment status, order ID if created, failure reason, and timestamps. It does not expose provider payloads or sensitive credentials.
 
-## Future endpoints
+## Saga and payment outcomes
 
-Checkout, order, payment, and allocation endpoints from the architecture proposal are not implemented in this phase.
+The saga uses `STARTED`, `PAYMENT_PENDING`, `PAYMENT_UNKNOWN`, `PAYMENT_SUCCEEDED`, `PAYMENT_FAILED`, `INVENTORY_CONFIRM_PENDING`, `COMPLETED`, `COMPENSATION_PENDING`, `COMPENSATED`, and `MANUAL_REVIEW` states. A deterministic local mock provider produces success (80%), decline (15%), or an initially unknown result (5%). Tests inject outcomes and do not rely on randomness.
+
+Provider calls happen after the intent transaction commits. Stable provider idempotency keys prevent duplicate charges. Success confirms the reservation's existing allocations and creates one order atomically. A decline releases the held stock and marks the reservation `COMPENSATED`. Unknown payment remains `UNKNOWN`, retains inventory, and schedules reconciliation with exponential backoff. Exhausting the configured retry limit moves the saga to `MANUAL_REVIEW` and retains stock.
+
+The mock provider's own result ledger is a separate PostgreSQL table to simulate lookup after a process restart. It is test infrastructure, not an external payment integration. No card or bank credentials are stored.
+
+## Background processing
+
+Celery Beat publishes due outbox rows every two seconds and scans checkout sagas every fifteen seconds. Workers claim saga leases in PostgreSQL. Expired leases are reclaimed with `FOR UPDATE SKIP LOCKED`; task delivery can repeat without duplicating orders, provider transactions, or stock movements. The recovery process uses persisted saga/payment state, not Redis as business truth.

@@ -104,13 +104,15 @@ Constraints/indexes: `UNIQUE (reservation_item_id, inventory_id)`; index `(inven
 | Column | Type | Rules |
 |---|---|---|
 | `id` | `uuid` | PK |
+| `saga_id` | `uuid` | NOT NULL UNIQUE FK → `checkout_saga.id` |
 | `reservation_id` | `uuid` | NOT NULL UNIQUE FK → `reservation.id` |
-| `status` | `varchar(24)` | NOT NULL; CHECK in `PENDING`, `CONFIRMED`, `CANCELLED`, `PAYMENT_REVIEW`, `FULFILMENT_REVIEW`, `FAILED` |
-| `total_minor` | `bigint` | NOT NULL CHECK >= 0 |
+| `customer_id` | `varchar(128)` | NOT NULL |
+| `status` | `varchar(16)` | NOT NULL; Phase 3 creates only `CONFIRMED` orders |
+| `total_amount` | `numeric(14,2)` | NOT NULL CHECK >= 0 |
 | `currency` | `char(3)` | NOT NULL |
-| `created_at`, `confirmed_at`, `updated_at` | `timestamptz` | created/updated NOT NULL; confirmed nullable |
+| `created_at`, `updated_at` | `timestamptz` | NOT NULL |
 
-Index `(status, created_at)` for operations. The distinct table name avoids SQL keyword confusion.
+The one-to-one saga relation prevents duplicate orders for a checkout. The total uses the immutable reservation line prices; mixed-currency reservations are rejected at checkout.
 
 ### `order_item`
 
@@ -121,45 +123,52 @@ Index `(status, created_at)` for operations. The distinct table name avoids SQL 
 | `sku` | `varchar(80)` | NOT NULL FK → `sku_catalog.sku`, immutable snapshot |
 | `fulfilment_node_id` | `bigint` | NOT NULL FK → `fulfilment_node.id` |
 | `quantity` | `bigint` | NOT NULL CHECK > 0 |
-| `unit_price_minor` | `bigint` | NOT NULL CHECK >= 0 |
+| `unit_price` | `numeric(12,2)` | NOT NULL CHECK >= 0 |
 | `currency` | `char(3)` | NOT NULL |
 
-Index `(order_id)` and `(fulfilment_node_id, sku)`. A row represents a SKU quantity assigned to one node; multiple rows can represent split fulfilment.
+Constraint `UNIQUE (order_id, sku, fulfilment_node_id)`. A row represents an existing reservation allocation assigned to one node; multiple rows can represent split fulfilment. Phase 3 does not run allocation optimization.
 
 ### `payment`
 
 | Column | Type | Rules |
 |---|---|---|
 | `id` | `uuid` | PK |
-| `order_id` | `uuid` | NOT NULL UNIQUE FK → `customer_order.id` |
-| `status` | `varchar(32)` | NOT NULL; CHECK in `PENDING`, `SUCCEEDED`, `DECLINED`, `UNKNOWN`, `RECONCILIATION_REQUIRED`, `NOT_PAID` |
-| `amount_minor` | `bigint` | NOT NULL CHECK >= 0 |
+| `saga_id` | `uuid` | NOT NULL UNIQUE FK → `checkout_saga.id` |
+| `status` | `varchar(16)` | NOT NULL; CHECK in `PENDING`, `SUCCEEDED`, `DECLINED`, `UNKNOWN` |
+| `amount` | `numeric(14,2)` | NOT NULL CHECK >= 0 |
 | `currency` | `char(3)` | NOT NULL |
-| `provider_key` | `varchar(160)` | NOT NULL UNIQUE, stable across retries |
-| `provider_reference` | `varchar(160)` | Nullable; UNIQUE when non-null |
-| `attempt_count` | `integer` | NOT NULL DEFAULT 0 CHECK >= 0 |
-| `last_error_code` | `varchar(80)` | Nullable; sanitized provider code |
-| `created_at`, `updated_at`, `last_checked_at` | `timestamptz` | created/updated NOT NULL; last checked nullable |
+| `provider_idempotency_key` | `varchar(160)` | NOT NULL UNIQUE, stable across retries |
+| `provider_reference` | `varchar(120)` | Nullable; UNIQUE when non-null |
+| `provider_response` | `jsonb` | NOT NULL; sanitized mock response |
+| `failure_reason` | `varchar(160)` | Nullable |
+| `created_at`, `updated_at` | `timestamptz` | NOT NULL |
 
-Index `(status, updated_at)` for payment reconciliation scans. Do not store card data or secrets in this table.
+Index `(status, updated_at)` supports reconciliation scans. Do not store card data or secrets in this table.
 
 ### `checkout_saga`
 
 | Column | Type | Rules |
 |---|---|---|
 | `id` | `uuid` | PK |
-| `order_id` | `uuid` | NOT NULL UNIQUE FK → `customer_order.id` |
 | `reservation_id` | `uuid` | NOT NULL UNIQUE FK → `reservation.id` |
-| `state` | `varchar(40)` | NOT NULL; finite state set below |
-| `step` | `varchar(40)` | NOT NULL; current persisted step |
-| `attempt_count` | `integer` | NOT NULL DEFAULT 0 CHECK >= 0 |
-| `next_attempt_at` | `timestamptz` | Nullable |
+| `idempotency_record_id` | `uuid` | NOT NULL UNIQUE FK → `idempotency_record.id` |
+| `state` | `varchar(32)` | NOT NULL; CHECK in the implemented states below |
+| `retry_count` | `integer` | NOT NULL DEFAULT 0 CHECK >= 0 |
+| `next_retry_at` | `timestamptz` | Nullable |
 | `lease_owner` | `varchar(120)` | Nullable worker identity |
 | `lease_until` | `timestamptz` | Nullable |
 | `last_error_code` | `varchar(80)` | Nullable; no unbounded stack trace |
 | `created_at`, `updated_at`, `completed_at` | `timestamptz` | created/updated NOT NULL; completed nullable |
 
-States: `CREATED`, `PAYMENT_PENDING`, `PAYMENT_UNKNOWN`, `RECONCILIATION_REQUIRED`, `PAYMENT_SUCCEEDED`, `PAYMENT_DECLINED`, `ALLOCATING`, `ALLOCATION_FAILED`, `COMPENSATING`, `CONFIRMING`, `COMPLETED`, `MANUAL_REVIEW`, `FAILED`. A DB CHECK may enforce the known labels; transition validity belongs in application code plus conditional updates. Index `(state, next_attempt_at)` and `(lease_until)` for recovery claiming.
+States: `STARTED`, `PAYMENT_PENDING`, `PAYMENT_UNKNOWN`, `PAYMENT_SUCCEEDED`, `PAYMENT_FAILED`, `INVENTORY_CONFIRM_PENDING`, `COMPLETED`, `COMPENSATION_PENDING`, `COMPENSATED`, `MANUAL_REVIEW`. The one-to-one `Payment` and `CustomerOrder` relations point back to the saga. The DB check constrains known labels; the service layer enforces transitions. Indexes cover `(state, next_retry_at)` and `lease_until` for recovery claims.
+
+### `checkout_event`
+
+Append-only checkout transition history with `id` (UUID PK), `saga_id` (FK), `event_type`, `operation_ref` (UUID), `occurred_at`, and JSON metadata. Constraint: `UNIQUE (saga_id, event_type, operation_ref)`.
+
+### `mock_provider_transaction`
+
+The local mock's provider-side ledger, separate from the checkout `payment` intent. It stores unique provider reference and idempotency key, status (`PENDING`, `SUCCEEDED`, `DECLINED`), an optional final resolution for initially unknown outcomes, reconciliation count, response JSON, and timestamps. This table enables deterministic restart/reconciliation tests; it is not a production external payment provider.
 
 ### `idempotency_record`
 

@@ -11,6 +11,7 @@ from rest_framework.generics import GenericAPIView, RetrieveAPIView
 from rest_framework.mixins import ListModelMixin
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
+from drf_spectacular.utils import extend_schema
 
 from apps.audit.models import ReservationAuditEvent
 from apps.audit.services import record_reservation_event
@@ -201,6 +202,15 @@ class ReservationSummarySerializer(serializers.ModelSerializer):
         fields = ["id", "customer_id", "status", "created_at", "held_at", "expires_at", "updated_at"]
 
 
+class CancelRequestSerializer(serializers.Serializer):
+    """Cancellation accepts an empty JSON object."""
+
+
+class CancelResponseSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    status = serializers.CharField()
+
+
 class ReservationCollectionView(ReservationCreateView, ListModelMixin):
     pagination_class = ReservationPagination
 
@@ -252,8 +262,9 @@ class ReservationCollectionView(ReservationCreateView, ListModelMixin):
 
 
 class ReservationCancelView(GenericAPIView):
-    serializer_class = serializers.Serializer
+    serializer_class = CancelRequestSerializer
 
+    @extend_schema(request=CancelRequestSerializer, responses={200: CancelResponseSerializer})
     def post(self, request, pk):
         key = request.headers.get("Idempotency-Key", "").strip()
         if not key or len(key) > 255:

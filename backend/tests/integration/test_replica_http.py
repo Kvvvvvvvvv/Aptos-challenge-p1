@@ -130,3 +130,61 @@ def test_duplicate_writes_across_replicas_share_one_hold_and_release():
         assert row["available_qty"] == original["available_qty"] + quantity
         assert row["reserved_qty"] == original["reserved_qty"] - quantity
         assert row["sold_qty"] + row["reserved_qty"] + row["available_qty"] == row["initial_qty"]
+
+
+def test_checkout_race_across_replicas_creates_one_saga_and_resolves_payment():
+    client_id = f"replica-checkout-{uuid4()}"
+    sku_code = os.getenv("REPLICA_TEST_SKU", "SKU-0001")
+    reservation_payload = {
+        "customer_id": client_id,
+        "items": [{"sku_code": sku_code, "quantity": 1}],
+    }
+    reservation_code, created = _request(
+        REPLICA_1,
+        "POST",
+        "/api/reservations/",
+        body=reservation_payload,
+        key=f"reservation-{uuid4()}",
+        client_id=client_id,
+    )
+    assert reservation_code == 202
+    reservation_id = created["id"]
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        _, reservation = _request(REPLICA_2, "GET", f"/api/reservations/{reservation_id}/")
+        if reservation["status"] != "PENDING":
+            break
+        time.sleep(0.25)
+    assert reservation["status"] == "ACTIVE", reservation
+
+    checkout_key = f"checkout-{uuid4()}"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        checkouts = list(
+            pool.map(
+                lambda base: _request(
+                    base,
+                    "POST",
+                    "/api/checkout/",
+                    body={"reservation_id": reservation_id},
+                    key=checkout_key,
+                    client_id=client_id,
+                ),
+                (REPLICA_1, REPLICA_2),
+            )
+        )
+    assert [code for code, _ in checkouts] == [202, 202]
+    assert checkouts[0][1] == checkouts[1][1]
+    checkout_id = checkouts[0][1]["checkout_id"]
+
+    deadline = time.monotonic() + 60
+    checkout = None
+    while time.monotonic() < deadline:
+        code, checkout = _request(REPLICA_2, "GET", f"/api/checkout/{checkout_id}/")
+        assert code == 200
+        if checkout["status"] in {"COMPLETED", "COMPENSATED", "MANUAL_REVIEW"}:
+            break
+        time.sleep(0.25)
+    assert checkout["status"] in {"COMPLETED", "COMPENSATED", "MANUAL_REVIEW"}, checkout
+    reservation = _request(REPLICA_1, "GET", f"/api/reservations/{reservation_id}/")[1]
+    assert reservation["status"] in {"CONFIRMED", "COMPENSATED", "CHECKOUT_PENDING"}
+    assert checkout["payment_status"] in {"SUCCEEDED", "DECLINED", "UNKNOWN"}

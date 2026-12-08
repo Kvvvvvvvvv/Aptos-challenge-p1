@@ -202,8 +202,12 @@ def release_stock(
     audit_operation_ref: UUID | None = None,
 ) -> bool:
     """Release an active reservation exactly once; return False on a duplicate."""
-    if terminal_status not in {Reservation.Status.CANCELLED, Reservation.Status.EXPIRED}:
-        raise ValueError("terminal_status must be CANCELLED or EXPIRED")
+    if terminal_status not in {
+        Reservation.Status.CANCELLED,
+        Reservation.Status.EXPIRED,
+        Reservation.Status.COMPENSATED,
+    }:
+        raise ValueError("terminal_status must be CANCELLED, EXPIRED, or COMPENSATED")
     return _release_stock_transaction(
         _reservation_pk(reservation), terminal_status, audit_operation_ref
     )
@@ -219,10 +223,16 @@ def _release_stock_transaction(
     if reservation.status in {
         Reservation.Status.CANCELLED,
         Reservation.Status.EXPIRED,
+        Reservation.Status.COMPENSATED,
         Reservation.Status.REJECTED,
     }:
         return False
-    if reservation.status != Reservation.Status.ACTIVE:
+    required_current_status = (
+        Reservation.Status.CHECKOUT_PENDING
+        if terminal_status == Reservation.Status.COMPENSATED
+        else Reservation.Status.ACTIVE
+    )
+    if reservation.status != required_current_status:
         raise InvalidReservationState(f"Cannot release stock for a {reservation.status} reservation.")
     if terminal_status == Reservation.Status.EXPIRED:
         db_now = Reservation.objects.filter(pk=reservation.pk).annotate(db_now=Now()).values_list(
@@ -268,7 +278,11 @@ def _release_stock_transaction(
             quantity=quantity,
             reference_type="reservation",
             reference_id=str(reservation.pk),
-            operation_key=_operation_key("release", str(reservation.pk), inventory_id),
+            operation_key=_operation_key(
+                "compensate" if terminal_status == Reservation.Status.COMPENSATED else "release",
+                str(reservation.pk),
+                inventory_id,
+            ),
         )
 
     reservation.status = terminal_status
@@ -279,15 +293,18 @@ def _release_stock_transaction(
     if terminal_status == Reservation.Status.CANCELLED:
         reservation.cancelled_at = now
         update_fields.append("cancelled_at")
-    else:
+    elif terminal_status == Reservation.Status.EXPIRED:
         reservation.expired_at = now
         update_fields.append("expired_at")
+    else:
+        reservation.compensated_at = now
+        update_fields.append("compensated_at")
     reservation.save(update_fields=update_fields)
-    event_type = (
-        ReservationAuditEvent.EventType.CANCELLED
-        if terminal_status == Reservation.Status.CANCELLED
-        else ReservationAuditEvent.EventType.EXPIRED
-    )
+    event_type = {
+        Reservation.Status.CANCELLED: ReservationAuditEvent.EventType.CANCELLED,
+        Reservation.Status.EXPIRED: ReservationAuditEvent.EventType.EXPIRED,
+        Reservation.Status.COMPENSATED: ReservationAuditEvent.EventType.COMPENSATED,
+    }[terminal_status]
     record_reservation_event(
         reservation,
         event_type,

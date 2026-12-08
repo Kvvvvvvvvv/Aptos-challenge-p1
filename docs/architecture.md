@@ -2,7 +2,7 @@
 
 ## Goals and scope
 
-This design targets the assessment workload: five warehouses, 200 store backrooms, and 50 scarce SKUs. It is a modular monolith: one Django REST Framework application, deployed as two replicas, backed by one PostgreSQL database. Celery workers perform delayed expiry and recovery work. Redis carries Celery messages only. A mock payment provider is an external dependency and is not called inside a database transaction.
+This design targets the assessment workload: five warehouses, 200 store backrooms, and 50 scarce SKUs. It is a modular monolith: one Django REST Framework application, deployed as two replicas, backed by one PostgreSQL database. Celery workers perform expiry and checkout recovery. Redis carries Celery messages only. The current payment adapter is a mock with its own persisted provider-result ledger; the adapter is called outside checkout transactions.
 
 The design keeps business operations in domain modules and persisted state in PostgreSQL. It does not claim exactly-once delivery from Celery or exactly-once effects at a payment provider. It uses durable state, idempotent operations, and reconciliation to make retries safe.
 
@@ -20,7 +20,7 @@ flowchart LR
     W[Celery default worker]
     RW[Celery recovery / expiry worker]
     Beat[Celery Beat\nperiodic dispatch]
-    Pay[Mock payment provider]
+    Pay[Mock payment adapter and ledger]
     Outbox[Transactional outbox rows]
 
     Client --> FE
@@ -56,11 +56,11 @@ flowchart LR
 
 ### Checkout and payment
 
-1. `POST /api/checkout` validates an active, unexpired reservation and atomically changes it to `CHECKOUT_PENDING` while creating an order shell and persisted checkout saga. This is a deliberate transition from the five-minute cart hold to a saga-owned hold: the original `expires_at` remains exactly five minutes after reservation creation, but expiry scanning only releases `ACTIVE` cart holds. A checkout started before expiry can keep stock held while payment is `UNKNOWN`, as required. It returns `202 Accepted` with a stable order/saga identifier.
+1. `POST /api/checkout/` validates an active, unexpired, customer-owned reservation and atomically changes it to `CHECKOUT_PENDING` while creating a payment intent and persisted checkout saga. The order is created only after a confirmed successful payment. The original `expires_at` remains the cart hold deadline; expiry scanning only releases `ACTIVE` cart holds. A checkout started before expiry can keep stock held while payment is `UNKNOWN`. The API returns `202 Accepted` with a stable checkout identifier.
 2. A durable outbox event causes a Celery worker to claim the next saga step using a lease and row lock. The worker persists its intent before calling the mock provider.
 3. The provider call uses a stable provider idempotency key derived from the payment record. No PostgreSQL transaction is held during the network call.
-4. A definitive decline moves the saga to compensation. A success is persisted and proceeds to allocation/order confirmation. A timeout is `UNKNOWN`; the payment state and saga are retained, the reservation remains held, and reconciliation queries the provider before proceeding.
-5. Allocation is computed from a snapshot of eligible inventory and distances. A reservation initially holds real node/SKU units; checkout may move this reservation's own held quantities between nodes while also considering additional sellable units. On commit, source and destination rows are locked and revalidated, and the transfer is atomic. If the snapshot is stale, the attempt is recomputed within its search limit; failure to find a feasible allocation invokes the documented compensation policy.
+4. A definitive decline moves the saga to compensation. A success is persisted and proceeds to confirmation of the existing reservation allocations and order creation. A timeout is `UNKNOWN`; the payment state and saga are retained, the reservation remains held, and reconciliation queries the provider before proceeding.
+5. Phase 3 does not run an allocation optimizer or move stock between nodes. It confirms the fulfilment-node allocations already recorded by the reservation service. Allocation search and reassignment remain later work.
 6. Each transition and its outbox event commit together. A restarted worker resumes from persisted saga state, not process memory.
 
 ### Expiry and recovery jobs
@@ -97,7 +97,7 @@ flowchart TB
       PG[(PostgreSQL)]
       R[(Redis)]
     end
-    MP[Mock payment provider]
+    MP[Mock payment adapter and ledger]
     Browser --> B1
     Browser --> B2
     B1 --> PG
@@ -115,7 +115,7 @@ flowchart TB
     CW --> MP
 ```
 
-Both Django replicas use the same `POSTGRES_HOST`, database, user, and password and the same Redis broker URL. The current Compose foundation has the two API services and two worker queues; a singleton Beat/outbox-publisher process is a required deployment addition before expiry/recovery jobs are operational. A scheduler leader/lease or one-replica deployment must prevent duplicate Beat schedules; duplicate task delivery is still safe by design. The frontend does not own business state. There are no separate domain microservices, Kafka, RabbitMQ, or Kubernetes requirements.
+Both Django replicas use the same `POSTGRES_HOST`, database, user, and password and the same Redis broker URL. Compose includes the two API services, default and recovery workers, and a singleton Beat/outbox publisher. Run only one Beat instance to avoid duplicate periodic scans; recovery and transition handling remain idempotent if tasks are delivered more than once. The frontend does not own business state. There are no separate domain microservices, Kafka, RabbitMQ, or Kubernetes requirements.
 
 ## Design choices and trade-offs
 
@@ -124,7 +124,7 @@ Both Django replicas use the same `POSTGRES_HOST`, database, user, and password 
 - **Saga vs. one long transaction:** provider calls have uncertain latency and outcomes. A persisted saga allows short transactions and restart recovery, at the cost of explicit state transitions and compensation.
 - **Bounded exact search vs. greedy allocation:** the item/node problem is combinatorial. A deterministic branch-and-bound search can optimize the primary shipment-count objective for manageable cases while enforcing a time/node budget; it must report when it falls back and must not advertise optimality after early termination.
 
-## Allocation search proposal
+## Allocation search proposal (future phase)
 
 Treat each eligible fulfilment node as a candidate shipment. For a customer request, form a demand vector by SKU and a capacity vector per node (`available_qty - safety_stock_qty`, or the checkout-held quantity assigned to that reservation). A feasible solution assigns all demand across selected nodes without exceeding any per-SKU capacity. Score solutions lexicographically: first minimize the number of nodes used (shipments), then minimize the sum of customer-to-node routing distances for those used nodes. Distances are a versioned input snapshot; missing distances use a documented high penalty or exclude the node.
 
@@ -136,4 +136,4 @@ Compare against a fixed nearest-node-per-item greedy baseline using identical ge
 
 ## Scope limitations
 
-These documents specify intended behavior; the current codebase is still a scaffold. No database models, task implementations, provider, scheduler, outbox publisher, allocation code, or recovery guarantees exist yet. The current `/health/` endpoint indicates HTTP process availability, not database or broker readiness.
+The repository contains the Phase 1 inventory core, Phase 2 reservation lifecycle, and Phase 3 checkout saga, mock payment, compensation, and reconciliation implementation. Allocation optimization and production payment integration remain future work. SQLite results do not establish PostgreSQL row-lock correctness; run the PostgreSQL concurrency and live two-replica suites before claiming those properties have been verified. `/health/` checks PostgreSQL and broker reachability, while Compose health checks still need a live stack run to verify runtime readiness.

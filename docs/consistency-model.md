@@ -1,8 +1,8 @@
 # Consistency and concurrency model
 
-## Phase 1–2 implementation
+## Phase 1–3 implementation
 
-PostgreSQL is authoritative for the implemented inventory, reservation, idempotency, audit, and outbox records. Order, payment, and checkout saga behavior is not implemented in Phase 2. Redis contains Celery broker messages and may be lost or replay messages without changing business state. Both Django replicas use the same PostgreSQL database; no replica-local memory, cache entry, or Redis key grants stock.
+PostgreSQL is authoritative for inventory, reservation, checkout saga, payment intent, order, idempotency, audit, mock-provider ledger, and outbox state. Redis contains Celery broker messages and may be lost or replay messages without changing business state. Both Django replicas use the same PostgreSQL database; no replica-local memory, cache entry, or Redis key grants stock.
 
 The implemented transition paths are:
 
@@ -10,6 +10,8 @@ The implemented transition paths are:
 - counters never become negative and obey the stock equation;
 - a reservation hold expires exactly five minutes after successful activation, according to the database clock;
 - every write transition has a durable idempotency key or action identity;
+- checkout cannot create an order unless payment is persisted as `SUCCEEDED`;
+- declined payments compensate held stock once, while unknown payments retain it;
 - duplicate task delivery and process restarts are handled through persisted state, stable movement keys, and recovery scans.
 
 The implementation uses database transactions, row locks, constraints, idempotency records, stable movement IDs, and persistent audit records. SQLite tests cover non-locking behavior only. PostgreSQL concurrency and live two-replica verification are still required before claiming cross-replica concurrency safety; configuration alone does not prove row-lock behavior.
@@ -67,9 +69,9 @@ When two replicas reserve the same node/SKU, PostgreSQL grants the row lock to o
 
 Multi-SKU reservations lock all inventory rows in the same sorted order, preventing the common deadlock pattern where one request locks SKU A then B while another locks B then A. PostgreSQL deadlock/serialization errors still require bounded transaction retry with the same idempotency record.
 
-## Reservation expiry and checkout boundary
+## Reservation expiry and checkout ownership
 
-`expires_at` is set at activation and is not extended on duplicate API calls. It defines the exact five-minute lifetime of the cart's `ACTIVE` hold. The Phase 2 `mark_checkout_pending` service locks the reservation and changes `ACTIVE` only if `expires_at > database_now`; this changes ownership to a checkout boundary without implementing checkout. Expiry changes only `ACTIVE` to `EXPIRED` if `expires_at <= database_now`. These transitions serialize via the reservation row lock. `CHECKOUT_PENDING` is excluded from the expiry scan and remains reserved for future checkout work.
+`expires_at` is set at activation and is not extended on duplicate API calls. It defines the exact five-minute lifetime of the cart's `ACTIVE` hold. `mark_checkout_pending` locks the reservation and changes `ACTIVE` only if `expires_at > database_now`. Expiry changes only `ACTIVE` to `EXPIRED` if `expires_at <= database_now`. These transitions serialize via the reservation row lock. `CHECKOUT_PENDING` is excluded from expiry and stays reserved until payment succeeds, payment is definitively declined and compensated, or an operator resolves manual review.
 
 ```mermaid
 stateDiagram-v2
@@ -79,8 +81,8 @@ stateDiagram-v2
     ACTIVE --> EXPIRED: expires_at reached; release stock
     ACTIVE --> CANCELLED: customer cancellation; release stock
     ACTIVE --> CHECKOUT_PENDING: checkout accepted before expires_at
-    CHECKOUT_PENDING --> CONFIRMED: payment and order complete
-    CHECKOUT_PENDING --> COMPENSATED: decline/no-charge or confirmed reversal
+    CHECKOUT_PENDING --> CONFIRMED: payment succeeded; inventory sold
+    CHECKOUT_PENDING --> COMPENSATED: payment declined; stock released
     REJECTED --> [*]
     EXPIRED --> [*]
     CANCELLED --> [*]
@@ -88,9 +90,9 @@ stateDiagram-v2
     COMPENSATED --> [*]
 ```
 
-The `CHECKOUT_PENDING → CONFIRMED/COMPENSATED` paths shown above describe the future checkout boundary only; Phase 2 implements the transition into `CHECKOUT_PENDING`, but not its exits.
+An unknown payment remains in `CHECKOUT_PENDING`; the expiry worker cannot release it. Reconciliation queries the mock provider by stable payment key/reference. Reaching the retry threshold changes the saga to `MANUAL_REVIEW` and continues to hold stock.
 
-Cancellation and expiry both require the reservation row lock and an `ACTIVE` state predicate, then release all mapped inventory in one transaction. For `CHECKOUT_PENDING`, cancellation is a saga compensation request; it cannot release stock while payment is unknown or known successful without resolving/reversing the payment first.
+Cancellation and expiry both require the reservation row lock and an `ACTIVE` state predicate, then release all mapped inventory in one transaction. Checkout compensation uses the inventory service's distinct `COMPENSATED` terminal transition and stable movement operation key; it is only allowed after a persisted payment decline. It cannot release stock while payment is unknown or successful.
 
 Celery Beat scans due reservations every five seconds. The expiry task claims rows with `FOR UPDATE SKIP LOCKED`; the release service locks each reservation, checks current state and database expiry, then releases stock and records movements/audit in the same transaction. Stable movement keys make retries harmless. A separate 15-second recovery scan requeues stale `PENDING` reservations through PostgreSQL outbox rows using the idempotency processing lease.
 
@@ -102,20 +104,22 @@ The first request inserts `PROCESSING` and commits the operation and saved respo
 
 Idempotency does not make external side effects transactional. Payment uses its own stable provider key and reconciliation. Inventory uses unique movement/action IDs. Saga transitions use conditional state updates. Those domain-level identities protect the gap between a committed database change and a lost HTTP response.
 
-## Saga and external calls
+## Checkout saga and provider calls
 
-Persist the intent/state and stable provider key, commit, call the provider without a database transaction, then persist the observed result in another short transaction. A crash between provider acceptance and result persistence may cause a retry; retry with the same provider key or query the provider before issuing another charge. `UNKNOWN` and `RECONCILIATION_REQUIRED` keep the reservation held. A confirmed no-charge result can enter compensation; a confirmed charge proceeds toward allocation/order confirmation.
+Persist the payment intent and stable provider key, commit, call the provider outside the checkout transaction, then persist the observed result in a separate transaction. A crash between provider acceptance and result persistence may cause a retry; retry with the same provider key or query the provider before issuing another charge. `UNKNOWN` keeps the reservation held. A confirmed decline enters compensation; a confirmed success confirms the existing reservation allocation and creates order rows in one transaction. The local mock provider records its simulated provider-side result in a separate table so a lost response can be reconciled after restart. Production provider integration is not included.
 
-Allocation runs against a snapshot for search. For each SKU, candidate capacity at a node is its sellable unreserved amount plus the current reservation's own held quantity at that node; stock held for other reservations is unavailable. The winning assignment may retain or transfer this reservation's held units. In a short commit transaction, lock the reservation and every source/destination inventory row in canonical order, revalidate, then update all reserved/available counters and movement rows atomically. If any selected node no longer has the required capacity, do not partially mutate: release locks, recompute with fresh stock a bounded number of times, and then follow the configured failure/compensation path. A transfer never makes inventory available to a competing reservation in between its release and destination hold because both are in the same transaction.
+Phase 3 does not run allocation optimization or transfer inventory between nodes. It uses the reservation's existing allocation rows to confirm a sale or compensate a decline. Allocation optimization remains a later phase.
 
 ## Two replicas and background delivery
 
 Both replicas serialize through PostgreSQL locks and unique constraints, not affinity or local locks. A request may move between replicas at any point and observe the same committed operation state. Celery is at-least-once: acknowledge/retry behavior can redeliver; workers must use stable task IDs, locks/leases, and conditional transitions. Use `FOR UPDATE SKIP LOCKED` for work claiming so independent workers take different rows. A lease is reclaimable after its expiry, including after `kill -9`.
 
-Outbox rows are written in the same database transaction as the state they announce. Publishing may happen more than once; marking `published_at` after broker publication has a crash window in both directions, so consumers remain idempotent. Expiry and stale-pending scans use PostgreSQL state to recover missed work if Redis loses a task. The outbox and Redis are delivery aids, not sources of truth.
+Outbox rows are written in the same database transaction as the state that requires work. Publishing may happen more than once; marking `published_at` after broker publication has a crash window in both directions, so consumers remain idempotent. Expiry, stale reservation, and stale saga scans use PostgreSQL state to recover missed work if Redis loses a task. Checkout events separately persist meaningful saga transitions. The outbox and Redis are delivery aids, not sources of truth.
 
 ## What this does not guarantee
 
 - No finite transaction protocol gives exactly-once execution across PostgreSQL, Redis, and an external payment provider. The design gives durable transitions and idempotent/reconcilable effects.
-- A bounded allocation search may stop before finding the global optimum; report search status and objective of the returned allocation.
+- The local mock provider and its PostgreSQL ledger do not model a real external processor's durability guarantees.
+- Manual review retains reserved inventory; operator tooling and a manual resolution API are not implemented.
+- Allocation optimization is not implemented in Phase 3; checkout uses the reservation's existing node assignments.
 - Database failover durability depends on PostgreSQL deployment and backup configuration, which are outside the current local Compose setup.

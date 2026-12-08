@@ -101,6 +101,7 @@ class ReservationReadSerializer(serializers.ModelSerializer):
             "remaining_hold_seconds", "items",
         ]
 
+    @extend_schema_field(serializers.IntegerField(allow_null=True))
     def get_remaining_hold_seconds(self, obj):
         if obj.status != Reservation.Status.ACTIVE or not obj.expires_at:
             return None
