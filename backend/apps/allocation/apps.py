@@ -1,0 +1,7 @@
+"""Django app configuration for Allocation."""
+from django.apps import AppConfig
+
+class AllocationConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "apps.allocation"
+    verbose_name = "Allocation"

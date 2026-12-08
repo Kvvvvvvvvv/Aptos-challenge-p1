@@ -1,0 +1,11 @@
+"""Celery app configuration; PostgreSQL remains the system of record."""
+import os
+from celery import Celery
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings.development")
+app = Celery("aptos_inventory")
+app.config_from_object("django.conf:settings", namespace="CELERY")
+app.conf.broker_url = os.getenv("CELERY_BROKER_URL", "redis://redis:6379/0")
+app.conf.task_default_queue = "default"
+app.conf.task_queues = None  # Define named queues as task modules are introduced.
+app.autodiscover_tasks()
