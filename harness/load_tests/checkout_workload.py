@@ -21,6 +21,7 @@ class API:
         self.latencies, self.status_counts, self.lock = latencies, status_counts, lock
         self.inflight = Counter()
         self.active_paths = Counter()
+        self.request_counts = Counter()
 
     def request(self, base, method, path, body=None, headers=None):
         payload = None if body is None else json.dumps(body).encode()
@@ -31,6 +32,7 @@ class API:
         with self.lock:
             self.inflight[base] += 1
             self.active_paths[(base, method, path)] += 1
+            self.request_counts[base] += 1
         try:
             with urlopen(request, timeout=self.timeout) as response:
                 status_code, data = response.status, response.read()
@@ -62,7 +64,12 @@ class API:
                     if url == base and count}
 
 
-def _poll(api, base, path, client_id, timeout_seconds, interval_seconds):
+def _poll(api, base, path, client_id, timeout_seconds, interval_seconds,
+          terminal_statuses=None):
+    if terminal_statuses is None:
+        terminal_statuses = {
+            "ACTIVE", "REJECTED", "EXPIRED", "CANCELLED", "COMPENSATED", "CONFIRMED",
+        }
     deadline = time.monotonic() + timeout_seconds
     last = None
     while time.monotonic() < deadline:
@@ -70,13 +77,26 @@ def _poll(api, base, path, client_id, timeout_seconds, interval_seconds):
         last = (code, body)
         if code != 200:
             return last
-        if body.get("status") in {"ACTIVE", "REJECTED", "EXPIRED", "CANCELLED", "COMPENSATED", "CONFIRMED",
-                                   "COMPLETED", "MANUAL_REVIEW", "PAYMENT_UNKNOWN"}:
-            return last
-        if body.get("status") in {"COMPLETED", "MANUAL_REVIEW"}:
+        if body.get("status") in terminal_statuses:
             return last
         time.sleep(interval_seconds)
     return last or (0, {"error": "poll timeout"})
+
+
+def _workload_status(before, after, during, outcomes, total, result_count, status_counts):
+    if before["violation_count"] or after["violation_count"] or any(
+        sample.get("violation_count", 0) or sample.get("status") != "PASS" for sample in during
+    ):
+        return "FAIL"
+    request_errors = outcomes["http_error"]
+    infrastructure_failure = request_errors > 0 or any(
+        code.isdigit() and int(code) >= 400 for code in status_counts
+    )
+    if infrastructure_failure:
+        return "FAIL"
+    if outcomes["unknown"] > 0 or outcomes["failed_checkout"] > 0 or result_count != total:
+        return "INCONCLUSIVE"
+    return "PASS"
 
 
 def _attempt(index, config, api, run_seed, dataset):
@@ -96,7 +116,7 @@ def _attempt(index, config, api, run_seed, dataset):
     result["reservation_http_status"] = code
     if code != 202 or "id" not in body:
         result["reservation_result"] = "http_error"
-        result["checkout_result"] = "failed_reservation"
+        result["checkout_result"] = "http_error"
         result["error"] = body
         return result
     reservation_id = body["id"]
@@ -106,6 +126,11 @@ def _attempt(index, config, api, run_seed, dataset):
     result["reservation_status"] = reservation_body.get("status", "UNKNOWN")
     if result["reservation_status"] != "ACTIVE":
         result["reservation_result"] = "failed_reservation"
+        result["checkout_result"] = (
+            "insufficient_inventory"
+            if result["reservation_status"] == "REJECTED"
+            else "failed_checkout"
+        )
         return result
     checkout_key = hashlib.sha256(f"checkout:{run_seed}:{index}".encode()).hexdigest()
     checkout_code, checkout = api.request(base, "POST", "/api/checkout/",
@@ -117,7 +142,8 @@ def _attempt(index, config, api, run_seed, dataset):
         result["error"] = checkout
         return result
     detail = _poll(api, base, f"/api/checkout/{checkout['checkout_id']}/", client_id,
-                   timeout_seconds=180, interval_seconds=1)
+                   timeout_seconds=180, interval_seconds=1,
+                   terminal_statuses={"COMPLETED", "COMPENSATED", "MANUAL_REVIEW"})
     detail_body = detail[1] if detail else {}
     result.update({"checkout_status": detail_body.get("status", "UNKNOWN"),
                    "payment_status": detail_body.get("payment_status", "UNKNOWN"),
@@ -134,8 +160,8 @@ def _attempt(index, config, api, run_seed, dataset):
 
 
 def run_checkout_workload(config, total_attempts=None, concurrency=None, seed=None, monitor_interval=30):
-    total = total_attempts or config.total_checkout_attempts
-    workers = concurrency or config.concurrency
+    total = config.total_checkout_attempts if total_attempts is None else total_attempts
+    workers = config.concurrency if concurrency is None else concurrency
     if total < 1 or workers < 1:
         raise ValueError("Total attempts and concurrency must be positive")
     latencies, status_counts, lock = [], Counter(), threading.Lock()
@@ -167,16 +193,22 @@ def run_checkout_workload(config, total_attempts=None, concurrency=None, seed=No
                             if sorted_ms else None)
     status_4xx = sum(value for code, value in status_counts.items() if code.isdigit() and 400 <= int(code) < 500)
     status_5xx = sum(value for code, value in status_counts.items() if code.isdigit() and int(code) >= 500)
+    request_errors = outcomes["http_error"]
+    run_status = _workload_status(
+        before, after, during, outcomes, total, len(results), status_counts
+    )
     return {
-        "status": "FAIL" if before["violation_count"] or after["violation_count"] or
-                            any(sample.get("violation_count", 0) for sample in during) or
-                            status_5xx else "PASS",
+        "status": run_status,
         "total_checkout_attempts": total, "configured_concurrency": workers,
-        "actual_worker_pool_size": min(workers, total), "distinct_api_replicas": len(config.api_urls),
+        "actual_worker_pool_size": min(workers, total),
+        "configured_api_replicas": len(config.api_urls),
+        "replicas_with_requests": sum(count > 0 for count in api.request_counts.values()),
+        "requests_by_api_replica": dict(api.request_counts),
         "successful_checkouts": outcomes["success"], "declined_payments": outcomes["declined"],
         "unknown_payments": outcomes["unknown"],
         "failed_reservations": reservation_outcomes["failed_reservation"] + reservation_outcomes["http_error"],
         "failed_checkouts": outcomes["failed_checkout"], "duplicate_requests": 0,
+        "request_level_errors": request_errors,
         "http_4xx_responses": status_4xx, "http_5xx_responses": status_5xx,
         "http_status_counts": dict(status_counts), "latency_sample_count": len(latencies),
         "latency_average_ms": statistics.fmean(latencies) if latencies else None,
@@ -185,6 +217,6 @@ def run_checkout_workload(config, total_attempts=None, concurrency=None, seed=No
         "elapsed_seconds": round(elapsed, 3), "invariants_before": before,
         "invariants_during": during, "invariants_after": after,
         "individual_attempts": results,
-        "expected_4xx_are_not_infrastructure_failures": True,
+        "expected_inventory_rejections_are_not_infrastructure_failures": True,
         "note": "Payment declines and insufficient-stock reservation rejections are expected outcomes.",
     }

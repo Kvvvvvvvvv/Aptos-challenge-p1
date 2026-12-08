@@ -28,6 +28,13 @@ class Command(BaseCommand):
         parser.add_argument("--reset", action="store_true", help="Flush the selected local assessment database first.")
 
     def handle(self, *args, **options):
+        # Validate and generate all deterministic input before an optional
+        # database flush, so invalid dataset arguments can never erase data.
+        dataset = generate_dataset(
+            seed=options["seed"], sku_count=options["skus"],
+            units_per_sku=options["units_per_sku"], safety_stock=options["safety_stock"],
+            customer_count=options["customers"],
+        )
         if options["reset"]:
             database = settings.DATABASES["default"]
             host = database.get("HOST") or "localhost"
@@ -40,11 +47,6 @@ class Command(BaseCommand):
                 raise CommandError("Reset confirmation did not match the configured database name.")
             call_command("flush", interactive=False, verbosity=0)
 
-        dataset = generate_dataset(
-            seed=options["seed"], sku_count=options["skus"],
-            units_per_sku=options["units_per_sku"], safety_stock=options["safety_stock"],
-            customer_count=options["customers"],
-        )
         with transaction.atomic():
             node_map = {}
             for record in (*dataset.warehouses, *dataset.stores):

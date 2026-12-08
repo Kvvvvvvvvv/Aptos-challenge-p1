@@ -2,7 +2,10 @@
 from collections import defaultdict
 from django.db.models import Count
 
+from apps.checkout.models import CheckoutSaga
 from apps.inventory.models import Inventory, InventoryMovement
+from apps.orders.models import CustomerOrder
+from apps.payments.models import MockProviderTransaction, Payment
 from apps.reservations.models import Reservation, ReservationItemAllocation
 
 
@@ -64,8 +67,33 @@ def check_database_invariants():
         row_count=Count("id")
     ).filter(row_count__gt=1):
         violations.append({"type": "duplicate_inventory_movement", **row})
+    for row in InventoryMovement.objects.filter(
+        reference_type="reservation",
+        movement_type__in=[InventoryMovement.MovementType.RESERVE,
+                           InventoryMovement.MovementType.RELEASE,
+                           InventoryMovement.MovementType.SALE],
+    ).values("inventory_id", "reference_id", "movement_type").annotate(
+        row_count=Count("id")
+    ).filter(row_count__gt=1):
+        violations.append({"type": "duplicate_reservation_stock_effect", **row})
+
+    for saga in CheckoutSaga.objects.filter(state=CheckoutSaga.State.COMPLETED).filter(order__isnull=True):
+        violations.append({"type": "completed_saga_without_order", "saga_id": str(saga.pk)})
+    for order in CustomerOrder.objects.exclude(saga__state=CheckoutSaga.State.COMPLETED).values_list("id", "saga_id"):
+        violations.append({"type": "order_without_completed_saga", "order_id": str(order[0]),
+                           "saga_id": str(order[1])})
+    for order in CustomerOrder.objects.exclude(saga__payment__status=Payment.Status.SUCCEEDED).values_list("id", flat=True):
+        violations.append({"type": "order_without_successful_payment", "order_id": str(order)})
+    for row in MockProviderTransaction.objects.values("provider_idempotency_key").annotate(
+        row_count=Count("id")
+    ).filter(row_count__gt=1):
+        violations.append({"type": "duplicate_provider_payment", **row})
     return {"status": "PASS" if not violations else "FAIL",
             "inventory_rows_checked": Inventory.objects.count(),
             "reservations_checked": Reservation.objects.count(),
             "movement_rows_checked": InventoryMovement.objects.count(),
+            "sagas_checked": CheckoutSaga.objects.count(),
+            "orders_checked": CustomerOrder.objects.count(),
+            "payments_checked": Payment.objects.count(),
+            "provider_transactions_checked": MockProviderTransaction.objects.count(),
             "violation_count": len(violations), "violations": violations}

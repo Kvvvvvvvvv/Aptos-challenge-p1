@@ -8,6 +8,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    ports: ["127.0.0.1:5432:5432"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -48,6 +49,10 @@ services:
       CELERY_BROKER_URL: redis://redis:6379/0
       BACKEND_REPLICA_1_URL: http://backend-1:8000
       BACKEND_REPLICA_2_URL: http://backend-2:8000
+      HARNESS_API_URLS: http://backend-1:8000,http://backend-2:8000
+      HARNESS_REPORT_DIR: /harness/reports
+    volumes:
+      - ./harness:/harness
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}

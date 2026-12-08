@@ -1,0 +1,60 @@
+{
+  "run_id": "8b8d9695-6dac-4883-bf67-1bcc49085e3e",
+  "dataset_seed": 20261208,
+  "application_version": "f37f1ebf360d5f7fa5466ac8845e6c2596f3f4cd",
+  "started_at": "2026-12-08T15:48:43.551855+00:00",
+  "ended_at": "2026-12-08T15:48:58.880585+00:00",
+  "configuration": {
+    "api_urls": [
+      "http://localhost:8001",
+      "http://localhost:8002"
+    ],
+    "total_checkout_attempts": 5000,
+    "concurrency": 100,
+    "sku_count": 50,
+    "units_per_sku": 1200,
+    "customer_count": 1000,
+    "reservation_poll_seconds": 0.5,
+    "seed": 20261208,
+    "failure_injection_seconds": 15.0,
+    "request_timeout_seconds": 10.0,
+    "report_dir": "harness/reports"
+  },
+  "checks": {
+    "workload": {
+      "status": "NOT RUN"
+    },
+    "invariants_before": {
+      "status": "NOT RUN"
+    },
+    "invariants_during": {
+      "status": "NOT RUN"
+    },
+    "invariants_after": {
+      "status": "NOT RUN"
+    },
+    "idempotency_replays": {
+      "status": "NOT RUN"
+    },
+    "crash_injection": {
+      "status": "NOT RUN"
+    },
+    "saga_recovery": {
+      "status": "NOT RUN"
+    },
+    "reservation_expiry": {
+      "status": "NOT RUN"
+    },
+    "allocation_benchmarks": {
+      "status": "NOT RUN"
+    },
+    "regression_suite": {
+      "status": "PASS",
+      "exit_code": 0,
+      "stdout": "................................................ssssssssss........       [100%]\n=========================== short test summary info ===========================\nSKIPPED [1] tests\\concurrency\\test_checkout_concurrency.py:72: PostgreSQL row locks are required\nSKIPPED [1] tests\\concurrency\\test_checkout_concurrency.py:92: PostgreSQL row locks are required\nSKIPPED [1] tests\\concurrency\\test_checkout_concurrency.py:122: PostgreSQL row locks are required\nSKIPPED [1] tests\\concurrency\\test_inventory_concurrency.py:58: PostgreSQL row locks are required\nSKIPPED [1] tests\\concurrency\\test_inventory_concurrency.py:83: PostgreSQL row locks are required\nSKIPPED [1] tests\\concurrency\\test_inventory_concurrency.py:146: PostgreSQL row locks are required\nSKIPPED [1] tests\\concurrency\\test_inventory_concurrency.py:188: PostgreSQL row locks are required\nSKIPPED [1] tests\\concurrency\\test_inventory_concurrency.py:220: PostgreSQL row locks are required\nSKIPPED [1] tests\\integration\\test_replica_http.py:56: requires two running Compose API replicas\nSKIPPED [1] tests\\integration\\test_replica_http.py:135: requires two running Compose API replicas\n56 passed, 10 skipped in 8.11s\n",
+      "stderr": "",
+      "settings_module": "config.settings.testing_sqlite"
+    }
+  },
+  "errors": []
+}

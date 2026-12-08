@@ -69,20 +69,25 @@ def run_crash_during_checkout(config, target="backend-1", attempts=1000, concurr
     time.sleep(max(0, delay))
     active_at_kill = api.active_paths_for(target_url)
     killed_at = time.time()
-    _docker("kill", "--signal", "SIGKILL", target)
-    inspect = subprocess.run(["docker", "inspect", "--format", "{{.State.ExitCode}}", container_id],
-                             capture_output=True, text=True, timeout=10)
-    exit_code = inspect.stdout.strip() if inspect.returncode == 0 else None
-    survivor_api = API((survivor_url,), config.request_timeout_seconds, latencies, statuses, lock)
-    survivor_health = _wait_healthy(survivor_api, survivor_url, timeout=20)
-    survivor_data = survivor_api.request(survivor_url, "GET", "/api/inventory/")[0] if survivor_health is True else None
-    for future in as_completed(futures):
-        try:
-            future_results.append(future.result())
-        except Exception as exc:
-            future_results.append({"checkout_result": "http_error", "error": repr(exc)})
-    pool.shutdown(wait=True)
-    _docker("up", "-d", target)
+    target_killed = False
+    try:
+        _docker("kill", "--signal", "SIGKILL", target)
+        target_killed = True
+        inspect = subprocess.run(["docker", "inspect", "--format", "{{.State.ExitCode}}", container_id],
+                                 capture_output=True, text=True, timeout=10)
+        exit_code = inspect.stdout.strip() if inspect.returncode == 0 else None
+        survivor_api = API((survivor_url,), config.request_timeout_seconds, latencies, statuses, lock)
+        survivor_health = _wait_healthy(survivor_api, survivor_url, timeout=20)
+        survivor_data = survivor_api.request(survivor_url, "GET", "/api/inventory/")[0] if survivor_health is True else None
+        for future in as_completed(futures):
+            try:
+                future_results.append(future.result())
+            except Exception as exc:
+                future_results.append({"checkout_result": "http_error", "error": repr(exc)})
+    finally:
+        pool.shutdown(wait=True)
+        if target_killed:
+            _docker("up", "-d", target)
     restart_health = _wait_healthy(survivor_api, target_url, timeout=120)
     close_old_connections()
     after = check_database_invariants()

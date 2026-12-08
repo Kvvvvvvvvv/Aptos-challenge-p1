@@ -21,6 +21,24 @@ def test_optimizer_minimizes_shipments_before_distance():
     assert result.optimality_proven
 
 
+def test_optimizer_uses_distance_as_tiebreaker_for_equal_shipment_count():
+    problem = AllocationProblem(
+        {"A": 1, "B": 1},
+        (
+            candidate(1, "FAR", {"A": 1, "B": 1}, 8),
+            candidate(2, "NEAR", {"A": 1, "B": 1}, 3),
+        ),
+        True,
+    )
+
+    result = optimize_allocation(problem)
+
+    assert result.shipment_count == 1
+    assert result.total_distance_km == 3
+    assert [node.node_code for node in result.selected_nodes] == ["NEAR"]
+    assert result.optimality_proven
+
+
 def test_optimizer_allows_split_sku_across_selected_nodes():
     problem = AllocationProblem({"A": 5}, (candidate(1, "A", {"A": 2}, 1), candidate(2, "B", {"A": 3}, 2)), True)
     result = optimize_allocation(problem)
