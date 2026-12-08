@@ -6,6 +6,8 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from django.db import transaction
 from django.db.models.functions import Now
 
+from apps.audit.models import ReservationAuditEvent
+from apps.audit.services import record_reservation_event
 from apps.idempotency.models import IdempotencyRecord
 from apps.inventory.models import Inventory, InventoryMovement
 from apps.reservations.models import Reservation, ReservationItemAllocation
@@ -59,7 +61,7 @@ def reserve_stock(
             record_id = Reservation.objects.filter(pk=reservation_id).values_list(
                 "idempotency_record_id", flat=True
             ).first()
-            Reservation.objects.filter(
+            rejected = Reservation.objects.filter(
                 pk=reservation_id, status=Reservation.Status.PENDING
             ).update(
                 status=Reservation.Status.REJECTED,
@@ -69,7 +71,16 @@ def reserve_stock(
             if record_id:
                 IdempotencyRecord.objects.filter(pk=record_id).update(
                     state=IdempotencyRecord.State.FAILED_FINAL,
+                    lease_until=None,
                     updated_at=Now(),
+                )
+            if rejected:
+                rejected_reservation = Reservation.objects.get(pk=reservation_id)
+                record_reservation_event(
+                    rejected_reservation,
+                    ReservationAuditEvent.EventType.REJECTED,
+                    reservation_id,
+                    metadata={"failure_code": "INSUFFICIENT_STOCK"},
                 )
         raise
 
@@ -172,7 +183,14 @@ def _reserve_stock_transaction(
     reservation.save(update_fields=["status", "held_at", "expires_at", "failure_code", "updated_at"])
     IdempotencyRecord.objects.filter(pk=reservation.idempotency_record_id).update(
         state=IdempotencyRecord.State.COMPLETED,
+        lease_until=None,
         updated_at=Now(),
+    )
+    record_reservation_event(
+        reservation,
+        ReservationAuditEvent.EventType.ACTIVATED,
+        reservation.pk,
+        metadata={"item_count": len(items)},
     )
     return reservation
 
@@ -181,15 +199,22 @@ def release_stock(
     reservation: Reservation | UUID,
     *,
     terminal_status: str = Reservation.Status.CANCELLED,
+    audit_operation_ref: UUID | None = None,
 ) -> bool:
     """Release an active reservation exactly once; return False on a duplicate."""
     if terminal_status not in {Reservation.Status.CANCELLED, Reservation.Status.EXPIRED}:
         raise ValueError("terminal_status must be CANCELLED or EXPIRED")
-    return _release_stock_transaction(_reservation_pk(reservation), terminal_status)
+    return _release_stock_transaction(
+        _reservation_pk(reservation), terminal_status, audit_operation_ref
+    )
 
 
 @transaction.atomic
-def _release_stock_transaction(reservation_id: UUID, terminal_status: str) -> bool:
+def _release_stock_transaction(
+    reservation_id: UUID,
+    terminal_status: str,
+    audit_operation_ref: UUID | None,
+) -> bool:
     reservation = Reservation.objects.select_for_update().get(pk=reservation_id)
     if reservation.status in {
         Reservation.Status.CANCELLED,
@@ -199,6 +224,12 @@ def _release_stock_transaction(reservation_id: UUID, terminal_status: str) -> bo
         return False
     if reservation.status != Reservation.Status.ACTIVE:
         raise InvalidReservationState(f"Cannot release stock for a {reservation.status} reservation.")
+    if terminal_status == Reservation.Status.EXPIRED:
+        db_now = Reservation.objects.filter(pk=reservation.pk).annotate(db_now=Now()).values_list(
+            "db_now", flat=True
+        ).get()
+        if reservation.expires_at is None or reservation.expires_at > db_now:
+            raise InvalidReservationState("The active reservation has not expired yet.")
 
     allocations = list(
         ReservationItemAllocation.objects.filter(reservation_item__reservation=reservation)
@@ -252,6 +283,17 @@ def _release_stock_transaction(reservation_id: UUID, terminal_status: str) -> bo
         reservation.expired_at = now
         update_fields.append("expired_at")
     reservation.save(update_fields=update_fields)
+    event_type = (
+        ReservationAuditEvent.EventType.CANCELLED
+        if terminal_status == Reservation.Status.CANCELLED
+        else ReservationAuditEvent.EventType.EXPIRED
+    )
+    record_reservation_event(
+        reservation,
+        event_type,
+        audit_operation_ref or reservation.pk,
+        metadata={"released_inventory_rows": len(quantities)},
+    )
     return True
 
 
@@ -317,6 +359,11 @@ def _confirm_sale_transaction(reservation_id: UUID) -> bool:
         db_now=Now()
     ).values_list("db_now", flat=True).get()
     reservation.save(update_fields=["status", "confirmed_at", "updated_at"])
+    record_reservation_event(
+        reservation,
+        ReservationAuditEvent.EventType.CONFIRMED,
+        reservation.pk,
+    )
     return True
 
 

@@ -6,11 +6,13 @@ from uuid import uuid4
 import pytest
 from django.db import close_old_connections, connection, connections
 from django.utils import timezone
+from rest_framework.test import APIClient
 
 from apps.idempotency.models import IdempotencyRecord
 from apps.inventory.models import FulfilmentNode, Inventory, SKU
 from apps.inventory.services import InsufficientStock, reserve_stock
 from apps.reservations.models import Reservation, ReservationItem
+from apps.reservations.tasks import expire_due_reservations
 
 
 pytestmark = [
@@ -123,3 +125,115 @@ def test_concurrent_requests_for_multiple_skus_preserve_stock_invariant():
         assert inventory.sold_qty + inventory.reserved_qty + inventory.available_qty == inventory.initial_qty
         assert inventory.sold_qty >= 0 and inventory.reserved_qty >= 0 and inventory.available_qty >= 0
         assert inventory.available_qty >= inventory.safety_stock_qty
+
+
+def _post_reservation_at_barrier(barrier, base_url, client_id, sku_code, key):
+    close_old_connections()
+    try:
+        barrier.wait(timeout=10)
+        response = APIClient().post(
+            base_url,
+            {"customer_id": client_id, "items": [{"sku_code": sku_code, "quantity": 1}]},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY=key,
+            HTTP_X_CLIENT_ID=client_id,
+        )
+        return response.status_code, response.data
+    finally:
+        connections.close_all()
+
+
+def test_concurrent_duplicate_create_requests_make_one_reservation():
+    node = FulfilmentNode.objects.create(code="IDEM-RACE", name="Idempotency race", node_type="WAREHOUSE")
+    sku = SKU.objects.create(sku_code="IDEM-RACE-SKU", name="Idempotency item")
+    Inventory.objects.create(fulfilment_node=node, sku=sku, initial_qty=5, available_qty=5)
+
+    barrier = Barrier(3)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(
+                _post_reservation_at_barrier,
+                barrier,
+                "/api/reservations/",
+                "same-client",
+                sku.sku_code,
+                "duplicate-create-race",
+            )
+            for _ in range(2)
+        ]
+        barrier.wait(timeout=10)
+        responses = [future.result(timeout=30) for future in futures]
+
+    assert [code for code, _ in responses] == [202, 202]
+    assert responses[0][1] == responses[1][1]
+    assert Reservation.objects.count() == 1
+    assert IdempotencyRecord.objects.filter(idempotency_key="duplicate-create-race").count() == 1
+
+
+def _cancel_at_barrier(barrier, reservation_id, key):
+    close_old_connections()
+    try:
+        barrier.wait(timeout=10)
+        response = APIClient().post(
+            f"/api/reservations/{reservation_id}/cancel/",
+            {},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY=key,
+        )
+        return response.status_code, response.data
+    finally:
+        connections.close_all()
+
+
+def test_concurrent_duplicate_cancellations_release_once():
+    node = FulfilmentNode.objects.create(code="CANCEL-RACE", name="Cancel race", node_type="WAREHOUSE")
+    sku = SKU.objects.create(sku_code="CANCEL-RACE-SKU", name="Cancel item")
+    inventory = Inventory.objects.create(fulfilment_node=node, sku=sku, initial_qty=1, available_qty=1)
+    reservation_id = _make_reservation(sku, "cancel-race-client")
+    reserve_stock(reservation_id)
+
+    barrier = Barrier(3)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(_cancel_at_barrier, barrier, reservation_id, "same-cancel-key")
+            for _ in range(2)
+        ]
+        barrier.wait(timeout=10)
+        responses = [future.result(timeout=30) for future in futures]
+
+    assert [code for code, _ in responses] == [200, 200]
+    assert responses[0][1] == responses[1][1]
+    inventory.refresh_from_db()
+    assert (inventory.available_qty, inventory.reserved_qty) == (1, 0)
+    assert inventory.movements.filter(movement_type="RELEASE").count() == 1
+
+
+def _expire_at_barrier(barrier):
+    close_old_connections()
+    try:
+        barrier.wait(timeout=10)
+        return expire_due_reservations()
+    finally:
+        connections.close_all()
+
+
+def test_two_expiry_workers_do_not_release_the_same_reservation():
+    node = FulfilmentNode.objects.create(code="EXP-RACE", name="Expiry race", node_type="WAREHOUSE")
+    sku = SKU.objects.create(sku_code="EXP-RACE-SKU", name="Expiry item")
+    inventory = Inventory.objects.create(fulfilment_node=node, sku=sku, initial_qty=1, available_qty=1)
+    reservation_id = _make_reservation(sku, "expiry-race-client")
+    reserve_stock(reservation_id)
+    Reservation.objects.filter(pk=reservation_id).update(expires_at=timezone.now() - timedelta(seconds=1))
+
+    barrier = Barrier(3)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(_expire_at_barrier, barrier) for _ in range(2)]
+        barrier.wait(timeout=10)
+        counts = [future.result(timeout=30) for future in futures]
+
+    inventory.refresh_from_db()
+    reservation = Reservation.objects.get(pk=reservation_id)
+    assert sum(counts) == 1
+    assert reservation.status == Reservation.Status.EXPIRED
+    assert (inventory.available_qty, inventory.reserved_qty) == (1, 0)
+    assert inventory.movements.filter(movement_type="RELEASE").count() == 1

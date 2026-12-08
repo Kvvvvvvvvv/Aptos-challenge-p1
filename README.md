@@ -1,32 +1,43 @@
 # Aptos P1: Omnichannel Inventory Reservation and Allocation
 
-Backend-first implementation for the Aptos Intern Hiring Coding Assessment. Phase 1 provides the inventory and reservation schema, transactional stock operations, a small reservation API, and a PostgreSQL concurrency test. Checkout, payment processing, and allocation optimization remain future work.
+This repository contains the first two implementation phases of the Aptos Intern Hiring Coding Assessment: PostgreSQL-backed inventory operations and a reservation lifecycle with durable idempotency, cancellation, automatic expiry, and audit events. Checkout/payment processing and allocation optimization are not implemented.
 
 ## Architecture and source of truth
 
-- Django REST Framework serves the API; `drf-spectacular` exposes OpenAPI at `/api/schema/` and Swagger UI at `/api/docs/`.
-- PostgreSQL is the authoritative store for inventory, reservations, idempotency records, and the task outbox. Inventory transitions update counters and append a movement in one database transaction.
-- Redis is used as the Celery broker only. It is not used to store authoritative stock or coordinate inventory locks.
-- The two Django containers connect to the same PostgreSQL and Redis services. PostgreSQL `SELECT FOR UPDATE` locks candidate inventory rows in a stable order; this strategy requires PostgreSQL and does not provide row-lock guarantees under SQLite.
-- A database outbox publisher dispatches reservation holds to Celery. The recovery worker listens on a separate `recovery` queue; recovery workflows are not implemented.
+- Django REST Framework serves the API. OpenAPI is at `/api/schema/`; Swagger UI is at `/api/docs/`.
+- PostgreSQL is authoritative for inventory, reservations, idempotency, lifecycle audit, and the task outbox. Inventory changes and their movement records commit together.
+- Redis is a Celery broker only. Inventory locking and reservation state do not depend on Redis keys or process-local locks.
+- Both Django replicas use the same PostgreSQL database and Redis broker. A migration service runs after PostgreSQL becomes healthy and before the API and worker services start.
+- Celery Beat publishes pending PostgreSQL outbox rows and scans for due reservation expiries. Default and recovery queue workers are separate; checkout saga recovery is future work.
 
-## Phase 1 data model
+## Reservation lifecycle
 
-The Django apps are split by domain. `inventory` contains fulfilment nodes, SKUs, inventory counters, and movement history. `reservations` contains reservation requests, items, and node allocations. `idempotency` stores request keys and durable Celery outbox events. The other domain apps are present as future boundaries and do not yet contain Phase 1 workflows.
+`POST /api/reservations/` commits a `PENDING` reservation, request lines, its stable `202 Accepted` response, a lifecycle audit record, and an outbox event in one transaction. The worker locks the reservation and candidate inventory rows, allocates all requested quantities across active nodes or rejects the whole request, writes movements/allocations, then activates the hold for exactly five minutes. The initial 202 response is replayed unchanged; clients poll the status URL for current state and allocations.
 
-Inventory has a unique `(fulfilment_node, sku)` pair, nonnegative quantity constraints, and the database check `sold_qty + reserved_qty + available_qty = initial_qty`. The database also protects `safety_stock_qty <= available_qty`; reservations can use only `available_qty - safety_stock_qty`. Reservation holds are all-or-nothing across requested SKUs and can split across active nodes. Holds expire five minutes after creation. Repeated reserve, release, sale confirmation, and adjustment operations use stable movement keys to avoid applying the same change twice.
+Cancellation and expiry release every allocation atomically through the inventory service. The cancellation endpoint requires an idempotency key. The expiry scanner selects due `ACTIVE` reservations with `FOR UPDATE SKIP LOCKED`; the release operation rechecks state and the database clock while holding the reservation lock. `CHECKOUT_PENDING` is an implemented ownership transition for future Phase 3 work and is excluded from cancellation and expiry.
 
-These mechanisms are implementation foundations, not a claim of crash recovery or tested multi-replica production readiness. In particular, run the PostgreSQL concurrency suite before relying on row-lock behaviour in deployment.
+Idempotency records are scoped by client, method, route, and key. Canonical request hashes reject a changed body with `409`; a matching request returns the saved response. The PostgreSQL unique constraint serializes concurrent requests across replicas. Reservation lifecycle events are persisted in `reservation_audit_event`.
 
 ## API
 
-- `GET /api/inventory/` — list inventory with SKU and node details.
-- `GET /api/inventory/{id}/` — retrieve one inventory row.
-- `POST /api/reservations/` — create an asynchronous reservation request; requires `Idempotency-Key`, returns `202 Accepted` and a status URL.
-- `GET /api/reservations/{id}/` — retrieve reservation status and any stock allocations.
-- `GET /health/` — process health endpoint.
+- `GET /health/` — readiness check for PostgreSQL and Redis.
+- `GET /api/inventory/` and `GET /api/inventory/{id}/` — read stock; list can filter by `sku_code` and `fulfilment_node_code`.
+- `POST /api/reservations/` — asynchronous reservation creation. Requires `Idempotency-Key`; request fields are `customer_id`, `items[{sku_code, quantity}]`, and optional `fulfilment_preferences.node_ids`.
+- `GET /api/reservations/{id}/` — reservation state, requested quantities, node allocations, timestamps, and remaining seconds for an active hold.
+- `GET /api/reservations/` — paginated listing; supports `status`, `customer_id`, `created_after`, `created_before`, `ordering`, `page`, and `page_size`.
+- `POST /api/reservations/{id}/cancel/` — idempotent cancellation of an active reservation. Requires `Idempotency-Key`.
 
-Anonymous clients can optionally scope idempotency keys with `X-Client-ID`; otherwise they share the `anonymous` scope. Reusing a key with a different canonical request returns `409 Conflict`.
+An accepted create response looks like:
+
+```json
+{
+  "id": "c2211ff4-5d7d-4a13-93d0-ea20bdf41352",
+  "status": "PENDING",
+  "status_url": "/api/reservations/c2211ff4-5d7d-4a13-93d0-ea20bdf41352/"
+}
+```
+
+Unauthenticated assessment clients may identify their idempotency scope with `X-Client-ID`; otherwise they share the `anonymous` scope. Authentication and tenant authorization are not implemented.
 
 ## Run with Docker Compose
 
@@ -38,21 +49,21 @@ Copy-Item .env.example .env
 docker compose up --build
 ```
 
-Compose waits for PostgreSQL health, runs migrations once, and then starts both API replicas, Celery workers, beat, and the Vite frontend. The APIs are at `http://localhost:8001` and `http://localhost:8002`; the frontend is at `http://localhost:5173`.
+The frontend is at `http://localhost:5173`; API replicas are at `http://localhost:8001` and `http://localhost:8002`. PostgreSQL, Redis, both APIs, both Celery workers, and the frontend have container health checks. The one-shot migration service must finish before APIs/workers start.
 
-To stop the stack, run `docker compose down`. Add `-v` only when you intend to delete local PostgreSQL and Redis data.
-
-To load repeatable sample inventory after startup:
+Load the repeatable assessment inventory before trying the API or the HTTP cross-replica test:
 
 ```powershell
 docker compose exec backend-1 python manage.py seed_inventory
 ```
 
-The command defaults to 5 warehouses, 200 store backrooms, 50 SKUs, 100 initial units, and 5 safety units per node/SKU. Options include `--warehouses`, `--stores`, `--skus`, `--stock`, and `--safety-stock`. Existing inventory quantities are preserved.
+The seed command defaults to 5 warehouses, 200 stores, 50 SKUs, 100 units, and 5 safety units per node/SKU. Existing stock quantities are preserved. Options: `--warehouses`, `--stores`, `--skus`, `--stock`, and `--safety-stock`.
+
+Stop the stack with `docker compose down`. Add `-v` only when you intend to remove PostgreSQL and Redis data.
 
 ## Tests
 
-Run non-concurrency service/API tests in the local Python environment:
+Fast non-concurrency tests can use SQLite:
 
 ```powershell
 cd backend
@@ -60,26 +71,33 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 $env:DJANGO_SETTINGS_MODULE = "config.settings.testing_sqlite"
-pytest
+pytest -q
 ```
 
-SQLite is only for the fast non-concurrency tests. Run the complete suite, including PostgreSQL row-lock integration tests, against the Compose database:
+Run row-lock, idempotency race, and expiry-worker concurrency tests against PostgreSQL:
 
 ```powershell
 docker compose up -d postgres redis
-docker compose run --rm backend-1 pytest
+docker compose run --rm backend-1 pytest -q tests/concurrency
 ```
 
-The PostgreSQL tests are marked to skip when a non-PostgreSQL database is configured. A skipped concurrency test is not evidence that concurrent reservations are safe.
+Run tests through both live API replicas (after starting the complete stack and seeding):
+
+```powershell
+docker compose up -d --build
+docker compose exec backend-1 pytest -q tests/integration/test_replica_http.py
+```
+
+The HTTP integration test submits duplicate create and cancel requests through both replicas, then checks the shared reservation and inventory state. PostgreSQL concurrency tests are skipped on SQLite; skipped tests do not verify row-lock safety.
 
 ## Project map
 
 ```text
-backend/       Django settings, domain apps, service layer, and tests
+backend/       Django settings, domain apps, service layer, migrations, and tests
 frontend/      React and Vite starter
 harness/       Load, fault, invariant, and allocation benchmark scaffolding
-docs/          Architecture and design documents
+docs/          Architecture, schema, consistency, failure, and API notes
 docker/        Backend and frontend container definitions
 ```
 
-See `docs/` for the architecture, database, consistency, failure handling, and API design documents. Migrations describe the schema in the repository; checkout, payments, saga recovery, and allocation optimization are not implemented in this phase.
+Checkout, payments, allocation optimization, authentication, and saga compensation/recovery remain outside Phases 1 and 2.

@@ -46,6 +46,8 @@ services:
       DJANGO_SETTINGS_MODULE: config.settings.development
       POSTGRES_HOST: postgres
       CELERY_BROKER_URL: redis://redis:6379/0
+      BACKEND_REPLICA_1_URL: http://backend-1:8000
+      BACKEND_REPLICA_2_URL: http://backend-2:8000
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
@@ -86,11 +88,16 @@ services:
       DJANGO_SETTINGS_MODULE: config.settings.development
       POSTGRES_HOST: postgres
       CELERY_BROKER_URL: redis://redis:6379/0
-    command: ["celery", "-A", "config", "worker", "--loglevel=INFO", "--queues=default"]
+    command: ["celery", "-A", "config", "worker", "--loglevel=INFO", "--queues=default", "--hostname=default@%h"]
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
       migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A config inspect ping --timeout=3 --destination=default@$$HOSTNAME | grep -q pong"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   celery-recovery-worker:
     build:
@@ -101,11 +108,16 @@ services:
       DJANGO_SETTINGS_MODULE: config.settings.development
       POSTGRES_HOST: postgres
       CELERY_BROKER_URL: redis://redis:6379/0
-    command: ["celery", "-A", "config", "worker", "--loglevel=INFO", "--queues=recovery"]
+    command: ["celery", "-A", "config", "worker", "--loglevel=INFO", "--queues=recovery", "--hostname=recovery@%h"]
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
       migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A config inspect ping --timeout=3 --destination=recovery@$$HOSTNAME | grep -q pong"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   celery-beat:
     build:

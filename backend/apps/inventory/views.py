@@ -9,7 +9,14 @@ class InventoryListView(ListAPIView):
     serializer_class = InventorySerializer
 
     def get_queryset(self):
-        return Inventory.objects.select_related("fulfilment_node", "sku").order_by(
+        queryset = Inventory.objects.select_related("fulfilment_node", "sku")
+        sku_code = self.request.query_params.get("sku_code")
+        node_code = self.request.query_params.get("fulfilment_node_code")
+        if sku_code:
+            queryset = queryset.filter(sku__sku_code=sku_code)
+        if node_code:
+            queryset = queryset.filter(fulfilment_node__code=node_code)
+        return queryset.order_by(
             "fulfilment_node_id", "sku__sku_code", "pk"
         )
 

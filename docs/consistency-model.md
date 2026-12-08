@@ -1,19 +1,18 @@
 # Consistency and concurrency model
 
-## Guarantees
+## Phase 1–2 implementation
 
-PostgreSQL is the only authority for inventory, reservations, orders, payments, idempotency, and saga state. Redis contains broker messages and may be lost or replay messages without changing the business truth. Both Django replicas use the same PostgreSQL primary; no replica-local memory, cache entry, or Redis key grants stock.
+PostgreSQL is authoritative for the implemented inventory, reservation, idempotency, audit, and outbox records. Order, payment, and checkout saga behavior is not implemented in Phase 2. Redis contains Celery broker messages and may be lost or replay messages without changing business state. Both Django replicas use the same PostgreSQL database; no replica-local memory, cache entry, or Redis key grants stock.
 
-The target guarantees are:
+The implemented transition paths are:
 
 - no two successful reservations can consume the same available units;
 - counters never become negative and obey the stock equation;
-- a reservation expires exactly five minutes after its persisted creation time, according to the database clock;
+- a reservation hold expires exactly five minutes after successful activation, according to the database clock;
 - every write transition has a durable idempotency key or action identity;
-- external payment uncertainty is represented as state and never inferred to mean failure;
-- duplicate task delivery and process restarts do not repeat a committed stock movement or order transition.
+- duplicate task delivery and process restarts are handled through persisted state, stable movement keys, and recovery scans.
 
-These are design guarantees to implement and verify. The current scaffold does not yet provide them.
+The implementation uses database transactions, row locks, constraints, idempotency records, stable movement IDs, and persistent audit records. SQLite tests cover non-locking behavior only. PostgreSQL concurrency and live two-replica verification are still required before claiming cross-replica concurrency safety; configuration alone does not prove row-lock behavior.
 
 ## Stock invariant and transitions
 
@@ -57,7 +56,7 @@ The operation should avoid holding unrelated rows longer than needed. If an impl
 1. Validate request syntax and claim the idempotency key in one short transaction. Create a `PENDING` reservation resource, its requested SKU/quantity lines, the stable `202` response body, and an outbox work event. Commit before the worker starts. A matching retry always receives the same saved `202` response, even after the operation's state changes; GET exposes the current state.
 2. In a new worker transaction, lock the pending reservation, select all candidate `(node, SKU)` inventory rows in canonical order with `SELECT ... FOR UPDATE`, and calculate a feasible all-or-nothing node assignment. Missing SKUs or unavailable stock set the reservation to `REJECTED` and commit no stock changes.
 3. Validate each requested quantity against `available_qty - safety_stock_qty` after lock acquisition. If any item cannot be fully held, reject the whole request.
-4. For a feasible request, update every row's reserved/available counters and version; add movement rows and allocation rows; set `held_at` and `expires_at = held_at + interval '5 minutes'`; change the reservation to `ACTIVE`; add an outbox expiry event.
+4. For a feasible request, update every row's reserved/available counters and version; add movement rows and allocation rows; set `held_at` and `expires_at = held_at + interval '5 minutes'`; change the reservation to `ACTIVE`; record a lifecycle audit event.
 5. Commit all stock changes and reservation state together. If any item fails, rollback all row changes so the multi-line reservation is all-or-nothing.
 
 Where a stock row may be absent, create/setup it through a unique `(node, sku)` insert, then retry the locked read after handling the uniqueness conflict. Do not interpret a missing row as zero and then perform an unlocked insert.
@@ -70,7 +69,7 @@ Multi-SKU reservations lock all inventory rows in the same sorted order, prevent
 
 ## Reservation expiry and checkout boundary
 
-`expires_at` is fixed at creation and is not extended on duplicate API calls. It defines the exact five-minute lifetime of the cart's `ACTIVE` hold. Checkout reads the database clock and conditionally changes `ACTIVE` to `CHECKOUT_PENDING` only if `expires_at > database_now`, in the same transaction that creates the saga. This changes ownership from the expiring cart hold to the persisted checkout saga; it does not move the timestamp or make an expired cart valid. Expiry changes only `ACTIVE` to `EXPIRED` if `expires_at <= database_now`. These predicates serialize via the reservation row lock: one transition wins and the other observes a non-active state. `CHECKOUT_PENDING` remains reserved while payment is unknown and ends only through saga confirmation or compensation. A delayed Celery task cannot authorize an expired checkout or release a saga-owned hold.
+`expires_at` is set at activation and is not extended on duplicate API calls. It defines the exact five-minute lifetime of the cart's `ACTIVE` hold. The Phase 2 `mark_checkout_pending` service locks the reservation and changes `ACTIVE` only if `expires_at > database_now`; this changes ownership to a checkout boundary without implementing checkout. Expiry changes only `ACTIVE` to `EXPIRED` if `expires_at <= database_now`. These transitions serialize via the reservation row lock. `CHECKOUT_PENDING` is excluded from the expiry scan and remains reserved for future checkout work.
 
 ```mermaid
 stateDiagram-v2
@@ -89,15 +88,17 @@ stateDiagram-v2
     COMPENSATED --> [*]
 ```
 
+The `CHECKOUT_PENDING → CONFIRMED/COMPENSATED` paths shown above describe the future checkout boundary only; Phase 2 implements the transition into `CHECKOUT_PENDING`, but not its exits.
+
 Cancellation and expiry both require the reservation row lock and an `ACTIVE` state predicate, then release all mapped inventory in one transaction. For `CHECKOUT_PENDING`, cancellation is a saga compensation request; it cannot release stock while payment is unknown or known successful without resolving/reversing the payment first.
 
-Expiry tasks use `(reservation_id, expiry_version)` or the reservation ID plus fixed expiry timestamp as their stable identity. Repeating the task checks current status and timestamp before returning inventory. A periodic database scan covers lost/delayed broker messages; an outbox row committed with the reservation allows task publication to be retried.
+Celery Beat scans due reservations every five seconds. The expiry task claims rows with `FOR UPDATE SKIP LOCKED`; the release service locks each reservation, checks current state and database expiry, then releases stock and records movements/audit in the same transaction. Stable movement keys make retries harmless. A separate 15-second recovery scan requeues stale `PENDING` reservations through PostgreSQL outbox rows using the idempotency processing lease.
 
 ## Idempotency across replicas
 
-The `idempotency_record` unique constraint on `(client_scope, key)` is shared across replicas. Store method, normalized route, canonical request hash, state, operation/resource reference, expiry, and the original response status/body. Both write endpoints create a durable operation resource and stable `202` acceptance response before background work begins. Repeated requests, including those arriving while processing, return that exact saved status/body. GET on the resource reports current progress. Completing background work changes the idempotency processing state but does not rewrite the original response.
+The current idempotency unique constraint is on `(client_id, method, request_path, idempotency_key)` and is shared across replicas. Records store a canonical request hash, state, operation/resource reference, processing lease, and original response status/body. Reservation creation saves a stable `202` acceptance response before background work begins. Cancellation saves its final synchronous response in the same transaction as stock release. Repeated requests return the saved response. GET reports current reservation progress; completing background work does not rewrite the original create response.
 
-The first request inserts `PROCESSING` and commits the operation and saved `202` response before longer work starts. A concurrent insert of the same key waits on the unique constraint, then reads the winner's row. Same key with a different request identity or hash returns `409 Conflict`. Same key with the same hash returns the same initial response even while work is running. Resource GET endpoints expose the latest representation. A stale lease can be reclaimed after a crash only by first checking whether the operation already committed.
+The first request inserts `PROCESSING` and commits the operation and saved response before longer work starts. A concurrent insert of the same scoped key waits on the unique constraint, then reads the winner's row. A changed canonical request returns `409 Conflict`. A stale pending-reservation lease is reclaimed by the recovery queue only after locking and rechecking the current reservation and idempotency state. Validation errors before acceptance leave no idempotency row.
 
 Idempotency does not make external side effects transactional. Payment uses its own stable provider key and reconciliation. Inventory uses unique movement/action IDs. Saga transitions use conditional state updates. Those domain-level identities protect the gap between a committed database change and a lost HTTP response.
 
@@ -111,7 +112,7 @@ Allocation runs against a snapshot for search. For each SKU, candidate capacity 
 
 Both replicas serialize through PostgreSQL locks and unique constraints, not affinity or local locks. A request may move between replicas at any point and observe the same committed operation state. Celery is at-least-once: acknowledge/retry behavior can redeliver; workers must use stable task IDs, locks/leases, and conditional transitions. Use `FOR UPDATE SKIP LOCKED` for work claiming so independent workers take different rows. A lease is reclaimable after its expiry, including after `kill -9`.
 
-Outbox rows are written in the same database transaction as the state they announce. Publishing may happen more than once; marking `published_at` after broker publication has a crash window in both directions, so consumers must remain idempotent. The PostgreSQL state and periodic scans provide recovery if Redis loses a task. The outbox is a delivery aid, not a second source of truth.
+Outbox rows are written in the same database transaction as the state they announce. Publishing may happen more than once; marking `published_at` after broker publication has a crash window in both directions, so consumers remain idempotent. Expiry and stale-pending scans use PostgreSQL state to recover missed work if Redis loses a task. The outbox and Redis are delivery aids, not sources of truth.
 
 ## What this does not guarantee
 
