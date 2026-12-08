@@ -126,7 +126,7 @@ The one-to-one saga relation prevents duplicate orders for a checkout. The total
 | `unit_price` | `numeric(12,2)` | NOT NULL CHECK >= 0 |
 | `currency` | `char(3)` | NOT NULL |
 
-Constraint `UNIQUE (order_id, sku, fulfilment_node_id)`. A row represents an existing reservation allocation assigned to one node; multiple rows can represent split fulfilment. Phase 3 does not run allocation optimization.
+Constraint `UNIQUE (order_id, sku, fulfilment_node_id)`. A row represents the reservation allocation assigned to one node; multiple rows can represent split fulfilment. Phase 4 optimizes before the reservation is held, and checkout retains these committed assignments.
 
 ### `payment`
 
@@ -219,6 +219,14 @@ Constraint: `UNIQUE (idempotency_ref)` prevents duplicate ledger effects. Index 
 | `created_at` | `timestamptz` | NOT NULL |
 
 Index `(available_at, created_at) WHERE published_at IS NULL`. Publisher claims batches with `FOR UPDATE SKIP LOCKED`. Redelivery is expected; consumers deduplicate by event/task identifier and validate current aggregate state.
+
+### Phase 4 allocation additions
+
+`reservation.customer_latitude` and `customer_longitude` are nullable decimal coordinates. Database checks require both or neither and constrain WGS84 ranges. The request hash includes supplied coordinates.
+
+`allocation_plan` has one row per reservation and stores algorithm, proof flags, explored states, termination reason, greedy fallback flag, elapsed optimizer time, distance metric/value, and a JSON explanation containing selected nodes and SKU quantities. It is written in the same transaction as inventory movements and reservation activation. This is an audit/explanation record; inventory counters and reservation allocations remain authoritative.
+
+The allocator consumes a snapshot of active SKU/node stock and calculates each capacity as `available_qty - safety_stock_qty`. It holds no row locks during search. Only the selected rows are locked, sorted by node, SKU, and inventory primary key, then revalidated before writes. A stale snapshot causes transaction rollback and bounded replanning.
 
 ## Relationships
 

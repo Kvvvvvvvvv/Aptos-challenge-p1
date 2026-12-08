@@ -49,7 +49,7 @@ Returns `202 Accepted` with a stable response:
 }
 ```
 
-Duplicate SKU lines are consolidated. Invalid SKU/node returns `422`; malformed data or missing idempotency key returns `400`. Insufficient stock becomes `REJECTED`; no partial stock is held.
+Duplicate SKU lines are consolidated. Optional `customer_location` has WGS84 `latitude` and `longitude` decimal values; omit it to disable distance optimization. Invalid SKU/node returns `422`; malformed data or missing idempotency key returns `400`. Insufficient stock becomes `REJECTED`; no partial stock is held. Allocation runs against a snapshot, then revalidates selected inventory rows under deterministic PostgreSQL row locks.
 
 ### `GET /api/reservations/{id}/` and `GET /api/reservations/`
 
@@ -83,6 +83,10 @@ The reservation has one saga maximum, enforced by a unique one-to-one relation. 
 ### `GET /api/checkout/{checkout_id}/`
 
 Requires the matching `X-Client-ID` or authenticated user identity. It returns checkout ID, reservation ID, saga status, payment status, order ID if created, failure reason, and timestamps. It does not expose provider payloads or sensitive credentials.
+
+### `GET /api/orders/{order_id}/allocation-explanation/`
+
+Requires `X-Client-ID` matching the order's customer ID. Returns selected nodes, per-SKU allocation quantities, shipment count, distance when known, greedy baseline comparison, search states, elapsed time, termination reason, and separate shipment-count/full optimality proof flags. Unknown order, wrong customer, or missing plan returns `404`.
 
 ## Saga and payment outcomes
 

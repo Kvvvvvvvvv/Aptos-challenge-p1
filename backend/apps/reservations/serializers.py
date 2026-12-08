@@ -33,10 +33,16 @@ class FulfilmentPreferencesSerializer(serializers.Serializer):
         return sorted(value)
 
 
+class CustomerLocationSerializer(serializers.Serializer):
+    latitude = serializers.DecimalField(max_digits=9, decimal_places=6, min_value=-90, max_value=90)
+    longitude = serializers.DecimalField(max_digits=9, decimal_places=6, min_value=-180, max_value=180)
+
+
 class ReservationCreateSerializer(serializers.Serializer):
     customer_id = serializers.CharField(max_length=128, allow_blank=False)
     items = ReservationItemInputSerializer(many=True, allow_empty=False)
     fulfilment_preferences = FulfilmentPreferencesSerializer(required=False)
+    customer_location = CustomerLocationSerializer(required=False)
 
     def validate_items(self, value):
         quantities: dict[str, int] = defaultdict(int)

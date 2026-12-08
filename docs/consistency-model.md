@@ -1,6 +1,6 @@
 # Consistency and concurrency model
 
-## Phase 1–3 implementation
+## Phase 1–4 implementation
 
 PostgreSQL is authoritative for inventory, reservation, checkout saga, payment intent, order, idempotency, audit, mock-provider ledger, and outbox state. Redis contains Celery broker messages and may be lost or replay messages without changing business state. Both Django replicas use the same PostgreSQL database; no replica-local memory, cache entry, or Redis key grants stock.
 
@@ -108,7 +108,7 @@ Idempotency does not make external side effects transactional. Payment uses its 
 
 Persist the payment intent and stable provider key, commit, call the provider outside the checkout transaction, then persist the observed result in a separate transaction. A crash between provider acceptance and result persistence may cause a retry; retry with the same provider key or query the provider before issuing another charge. `UNKNOWN` keeps the reservation held. A confirmed decline enters compensation; a confirmed success confirms the existing reservation allocation and creates order rows in one transaction. The local mock provider records its simulated provider-side result in a separate table so a lost response can be reconciled after restart. Production provider integration is not included.
 
-Phase 3 does not run allocation optimization or transfer inventory between nodes. It uses the reservation's existing allocation rows to confirm a sale or compensate a decline. Allocation optimization remains a later phase.
+Phase 4 plans from an unlocked PostgreSQL inventory snapshot and persists a result with proof/termination metadata. A short commit transaction locks only selected inventory rows in deterministic `(fulfilment_node_id, sku_id, pk)` order, revalidates activity and sellable capacity, then creates counters, allocations, movements, and explanation atomically. A stale plan rolls back and triggers bounded replanning. Coordinates missing from the customer or any candidate node mean distance is unavailable, with no fabricated distance value. Checkout still consumes the committed allocations and does not re-run the optimizer.
 
 ## Two replicas and background delivery
 
@@ -121,5 +121,5 @@ Outbox rows are written in the same database transaction as the state that requi
 - No finite transaction protocol gives exactly-once execution across PostgreSQL, Redis, and an external payment provider. The design gives durable transitions and idempotent/reconcilable effects.
 - The local mock provider and its PostgreSQL ledger do not model a real external processor's durability guarantees.
 - Manual review retains reserved inventory; operator tooling and a manual resolution API are not implemented.
-- Allocation optimization is not implemented in Phase 3; checkout uses the reservation's existing node assignments.
+- Allocation optimality is limited by configured state/time bounds; result flags distinguish shipment-count proof from full shipment-and-distance proof.
 - Database failover durability depends on PostgreSQL deployment and backup configuration, which are outside the current local Compose setup.

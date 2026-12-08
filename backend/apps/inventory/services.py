@@ -5,12 +5,16 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from django.db import transaction
 from django.db.models.functions import Now
+from math import asin, cos, radians, sin, sqrt
+from django.conf import settings
 
 from apps.audit.models import ReservationAuditEvent
 from apps.audit.services import record_reservation_event
 from apps.idempotency.models import IdempotencyRecord
 from apps.inventory.models import Inventory, InventoryMovement
 from apps.reservations.models import Reservation, ReservationItemAllocation
+from apps.allocation.engine import AllocationCandidate, AllocationProblem, optimize_allocation
+from apps.allocation.models import AllocationPlan
 
 
 class InventoryOperationError(Exception):
@@ -46,14 +50,24 @@ def reserve_stock(
     *,
     preferred_node_ids: list[int] | None = None,
 ) -> Reservation:
-    """Allocate and hold every requested SKU across active nodes atomically.
-
-    Candidate inventory rows are locked in `(node_id, SKU id, inventory id)`
-    order. This is deterministic and deliberately not an allocation optimizer.
-    """
+    """Plan from a snapshot, then lock selected rows and revalidate before commit."""
     reservation_id = _reservation_pk(reservation)
     try:
-        return _reserve_stock_transaction(reservation_id, preferred_node_ids)
+        for _ in range(settings.ALLOCATION_COMMIT_RETRIES + 1):
+            snapshot = _allocation_snapshot(reservation_id, preferred_node_ids)
+            if snapshot[0] is None:
+                return _existing_active_reservation(snapshot[1])
+            result = optimize_allocation(
+                snapshot[0], max_states=settings.ALLOCATION_MAX_STATES,
+                max_seconds=settings.ALLOCATION_MAX_SECONDS,
+            )
+            if not result.feasible:
+                raise InsufficientStock("Insufficient sellable stock for the complete reservation.")
+            try:
+                return _commit_allocation(reservation_id, snapshot[1], result)
+            except StaleAllocationPlan:
+                continue
+        raise InsufficientStock("Inventory changed while allocation was being committed.")
     except InsufficientStock:
         # The stock transaction has rolled back in full. Persist the operation
         # result separately so another delivery cannot partially retry it.
@@ -85,74 +99,97 @@ def reserve_stock(
         raise
 
 
-@transaction.atomic
-def _reserve_stock_transaction(
-    reservation_id: UUID, preferred_node_ids: list[int] | None
-) -> Reservation:
-    reservation = Reservation.objects.select_for_update().get(pk=reservation_id)
-    items = list(reservation.items.select_for_update().select_related("sku").order_by("sku__sku_code", "pk"))
+class StaleAllocationPlan(Exception):
+    """The snapshot no longer fits current locked inventory."""
+
+
+def _existing_active_reservation(reservation):
+    allocations = list(ReservationItemAllocation.objects.filter(
+        reservation_item__reservation=reservation
+    ).values_list("inventory_id", "allocated_quantity"))
+    movements = {m.operation_key: (m.movement_type, m.quantity) for m in InventoryMovement.objects.filter(
+        reference_type="reservation", reference_id=str(reservation.pk)
+    )}
+    if allocations and all(movements.get(_operation_key("reserve", str(reservation.pk), inventory_id)) ==
+                           (InventoryMovement.MovementType.RESERVE, quantity)
+                           for inventory_id, quantity in allocations):
+        return reservation
+    raise IdempotencyConflict("The reservation is active with a different or incomplete stock operation.")
+
+
+def _haversine_km(lat1, lon1, lat2, lon2):
+    radius = 6371.0088
+    dlat, dlon = radians(float(lat2 - lat1)), radians(float(lon2 - lon1))
+    value = sin(dlat / 2) ** 2 + cos(radians(float(lat1))) * cos(radians(float(lat2))) * sin(dlon / 2) ** 2
+    return 2 * radius * asin(sqrt(value))
+
+
+def _allocation_snapshot(reservation_id, preferred_node_ids):
+    reservation = Reservation.objects.get(pk=reservation_id)
+    items = list(reservation.items.select_related("sku").order_by("sku__sku_code", "pk"))
     if not items:
         raise InvalidReservationState("A reservation must contain at least one item.")
-
     if reservation.status == Reservation.Status.ACTIVE:
-        allocations = list(
-            ReservationItemAllocation.objects.filter(reservation_item__reservation=reservation)
-            .values_list("inventory_id", "allocated_quantity")
-        )
-        movements = {
-            movement.operation_key: (movement.movement_type, movement.quantity)
-            for movement in InventoryMovement.objects.filter(
-                reference_type="reservation", reference_id=str(reservation.pk)
-            )
-        }
-        if allocations and all(
-            movements.get(
-                _operation_key("reserve", str(reservation.pk), inventory_id)
-            ) == (InventoryMovement.MovementType.RESERVE, quantity)
-            for inventory_id, quantity in allocations
-        ):
-            return reservation
-        raise IdempotencyConflict("The reservation is already active with a different or incomplete stock operation.")
+        return None, reservation
     if reservation.status != Reservation.Status.PENDING:
         raise InvalidReservationState(f"Cannot reserve stock for a {reservation.status} reservation.")
-
-    requested_by_sku: dict[int, int] = {}
+    requested = {}
     for item in items:
-        requested_by_sku[item.sku_id] = item.requested_quantity
         if not item.sku.is_active:
             raise InsufficientStock(f"SKU {item.sku.sku_code} is inactive.")
-
+        requested[item.sku.sku_code] = item.requested_quantity
     inventory_query = Inventory.objects.filter(
-        sku_id__in=requested_by_sku,
+        sku_id__in=requested,
         fulfilment_node__is_active=True,
+        sku__is_active=True,
     )
     if preferred_node_ids:
         inventory_query = inventory_query.filter(fulfilment_node_id__in=preferred_node_ids)
-    locked_inventory = list(
-        inventory_query.select_for_update(of=("self",))
-        .select_related("sku")
-        .order_by("fulfilment_node_id", "sku_id", "pk")
+    rows = list(inventory_query.select_related("fulfilment_node", "sku").order_by("fulfilment_node__code", "sku_id", "pk"))
+    nodes = {}
+    row_by_key = {}
+    for row in rows:
+        node = row.fulfilment_node
+        nodes[node.pk] = node
+        row_by_key[(node.pk, row.sku.sku_code)] = row
+    distance_available = bool(
+        reservation.customer_latitude is not None
+        and reservation.customer_longitude is not None
+        and nodes
+        and all(n.latitude is not None and n.longitude is not None for n in nodes.values())
     )
+    candidates = []
+    for node in sorted(nodes.values(), key=lambda n: (n.code, n.pk)):
+        capacities = {
+            sku: max(0, row_by_key[(node.pk, sku)].available_qty - row_by_key[(node.pk, sku)].safety_stock_qty)
+            for sku in requested if (node.pk, sku) in row_by_key
+        }
+        distance = _haversine_km(reservation.customer_latitude, reservation.customer_longitude, node.latitude, node.longitude) if distance_available else None
+        candidates.append(AllocationCandidate(node.pk, node.code, capacities, distance))
+    problem = AllocationProblem(requested, tuple(candidates), distance_available)
+    return problem, (items, row_by_key)
 
-    inventory_by_sku: dict[int, list[Inventory]] = defaultdict(list)
-    for row in locked_inventory:
-        if row.sku.is_active:
-            inventory_by_sku[row.sku_id].append(row)
 
-    plan: list[tuple[object, Inventory, int]] = []
-    for item in items:
-        remaining = item.requested_quantity
-        for row in inventory_by_sku[item.sku_id]:
-            sellable = row.available_qty - row.safety_stock_qty
-            take = min(remaining, sellable)
-            if take > 0:
-                plan.append((item, row, take))
-                remaining -= take
-            if remaining == 0:
-                break
-        if remaining:
-            raise InsufficientStock(f"Insufficient sellable stock for {item.sku.sku_code}.")
-
+@transaction.atomic
+def _commit_allocation(reservation_id, snapshot_data, result):
+    reservation = Reservation.objects.select_for_update().get(pk=reservation_id)
+    if reservation.status == Reservation.Status.ACTIVE:
+        return _existing_active_reservation(reservation)
+    if reservation.status != Reservation.Status.PENDING:
+        raise InvalidReservationState(f"Cannot reserve stock for a {reservation.status} reservation.")
+    items, row_by_key = snapshot_data
+    item_by_sku = {item.sku.sku_code: item for item in items}
+    wanted_keys = {(line.node_id, line.sku_code) for line in result.allocations}
+    ids = [row_by_key[key].pk for key in wanted_keys]
+    locked = list(Inventory.objects.filter(pk__in=ids).select_for_update(of=("self",)).select_related("sku", "fulfilment_node").order_by("fulfilment_node_id", "sku_id", "pk"))
+    locked_by_key = {(row.fulfilment_node_id, row.sku.sku_code): row for row in locked}
+    for line in result.allocations:
+        row = locked_by_key.get((line.node_id, line.sku_code))
+        if row is None or not row.fulfilment_node.is_active or not row.sku.is_active or row.available_qty - row.safety_stock_qty < line.quantity:
+            raise StaleAllocationPlan
+    if InventoryMovement.objects.filter(reference_type="reservation", reference_id=str(reservation.pk), movement_type=InventoryMovement.MovementType.RESERVE).exists():
+        raise IdempotencyConflict("A reservation stock movement already exists without a matching active state.")
+    plan = [(item_by_sku[line.sku_code], locked_by_key[(line.node_id, line.sku_code)], line.quantity) for line in result.allocations]
     for item, row, quantity in plan:
         row.available_qty -= quantity
         row.reserved_qty += quantity
@@ -181,6 +218,21 @@ def _reserve_stock_transaction(
     reservation.expires_at = held_at + timedelta(minutes=5)
     reservation.failure_code = None
     reservation.save(update_fields=["status", "held_at", "expires_at", "failure_code", "updated_at"])
+    AllocationPlan.objects.update_or_create(
+        reservation=reservation,
+        defaults={
+            "algorithm_used": result.algorithm_used,
+            "optimality_proven": result.optimality_proven,
+            "shipment_count_optimality_proven": result.shipment_count_optimality_proven,
+            "explored_states": result.explored_states,
+            "termination_reason": result.termination_reason,
+            "fallback_to_greedy": result.fallback_to_greedy,
+            "elapsed_ms": result.elapsed_ms,
+            "distance_metric": result.distance_metric,
+            "total_distance_km": result.total_distance_km,
+            "explanation": result.as_dict(),
+        },
+    )
     IdempotencyRecord.objects.filter(pk=reservation.idempotency_record_id).update(
         state=IdempotencyRecord.State.COMPLETED,
         lease_until=None,

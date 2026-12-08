@@ -74,7 +74,44 @@ def test_successful_reservation(stock_context):
     assert result.expires_at - result.held_at == timedelta(minutes=5)
     assert (inventory.available_qty, inventory.reserved_qty) == (7, 3)
     assert reservation.items.get().allocations.get().allocated_quantity == 3
+    assert reservation.allocation_plan.explanation["shipment_count"] == 1
+    assert reservation.allocation_plan.explanation["optimality_proven"] is False
+    assert reservation.allocation_plan.explanation["distance_metric"] == "unavailable"
     assert_invariant(inventory)
+
+
+def test_stale_allocation_snapshot_replans_to_another_node(monkeypatch):
+    from apps.inventory import services
+
+    node_a = FulfilmentNode.objects.create(code="A-NEAR", name="A", node_type="STORE")
+    node_b = FulfilmentNode.objects.create(code="B-FAR", name="B", node_type="WAREHOUSE")
+    sku = SKU.objects.create(sku_code="SKU-STALE", name="Stale plan")
+    row_a = Inventory.objects.create(fulfilment_node=node_a, sku=sku, initial_qty=5, available_qty=5)
+    row_b = Inventory.objects.create(fulfilment_node=node_b, sku=sku, initial_qty=5, available_qty=5)
+    reservation = make_reservation([(sku, 5)])
+    competitor = make_reservation([(sku, 5)])
+    original_commit = services._commit_allocation
+    competitor_reserved = False
+
+    def consume_planned_node(reservation_id, snapshot_data, result):
+        nonlocal competitor_reserved
+        if not competitor_reserved:
+            competitor_reserved = True
+            services.reserve_stock(competitor)
+        return original_commit(reservation_id, snapshot_data, result)
+
+    monkeypatch.setattr(services, "_commit_allocation", consume_planned_node)
+    services.reserve_stock(reservation)
+
+    allocation = reservation.items.get().allocations.get()
+    assert allocation.inventory_id == row_b.pk
+    row_a.refresh_from_db()
+    row_b.refresh_from_db()
+    assert row_a.reserved_qty == 5
+    assert row_b.reserved_qty == 5
+    assert reservation.allocation_plan.explanation["shipment_count"] == 1
+    assert_invariant(row_a)
+    assert_invariant(row_b)
 
 
 def test_insufficient_inventory_rejects_without_changing_stock(stock_context):

@@ -18,6 +18,8 @@ class Reservation(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     customer_id = models.CharField(max_length=128, null=True, blank=True)
+    customer_latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    customer_longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     status = models.CharField(max_length=24, choices=Status.choices, default=Status.PENDING)
     created_at = models.DateTimeField(auto_now_add=True)
     held_at = models.DateTimeField(null=True, blank=True)
@@ -37,6 +39,19 @@ class Reservation(models.Model):
     class Meta:
         db_table = "reservation"
         constraints = [
+            models.CheckConstraint(
+                condition=(Q(customer_latitude__isnull=True, customer_longitude__isnull=True)
+                           | Q(customer_latitude__isnull=False, customer_longitude__isnull=False)),
+                name="reservation_customer_coordinates_pair",
+            ),
+            models.CheckConstraint(
+                condition=Q(customer_latitude__isnull=True) | Q(customer_latitude__gte=-90, customer_latitude__lte=90),
+                name="reservation_customer_latitude_range",
+            ),
+            models.CheckConstraint(
+                condition=Q(customer_longitude__isnull=True) | Q(customer_longitude__gte=-180, customer_longitude__lte=180),
+                name="reservation_customer_longitude_range",
+            ),
             models.CheckConstraint(
                 condition=Q(
                     status__in=[

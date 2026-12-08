@@ -166,6 +166,16 @@ def test_checkout_success_confirms_stock_and_creates_one_order(active_reservatio
     reservation.refresh_from_db()
     inventory.refresh_from_db()
     order = CustomerOrder.objects.get(saga=saga)
+    explanation = APIClient().get(
+        f"/api/orders/{order.pk}/allocation-explanation/",
+        HTTP_X_CLIENT_ID="checkout-customer",
+    )
+    assert explanation.status_code == 200
+    assert explanation.data["shipment_count"] == 1
+    assert explanation.data["distance_metric"] == "unavailable"
+    assert APIClient().get(
+        f"/api/orders/{order.pk}/allocation-explanation/", HTTP_X_CLIENT_ID="somebody-else"
+    ).status_code == 404
     assert saga.state == CheckoutSaga.State.COMPLETED
     assert payment.status == Payment.Status.SUCCEEDED
     assert reservation.status == Reservation.Status.CONFIRMED

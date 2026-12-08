@@ -88,6 +88,8 @@ class ReservationCreateView(GenericAPIView):
                 for item in values["items"]
             ],
             "fulfilment_preferences": values["fulfilment_preferences"],
+            "customer_location": ({k: str(v) for k, v in values["customer_location"].items()}
+                                  if values.get("customer_location") else None),
         }
 
         with transaction.atomic():
@@ -106,6 +108,8 @@ class ReservationCreateView(GenericAPIView):
 
             reservation = Reservation.objects.create(
                 customer_id=values["customer_id"],
+                customer_latitude=(values.get("customer_location") or {}).get("latitude"),
+                customer_longitude=(values.get("customer_location") or {}).get("longitude"),
                 idempotency_record=record,
             )
             ReservationItem.objects.bulk_create(

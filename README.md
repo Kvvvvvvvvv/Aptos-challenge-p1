@@ -1,6 +1,6 @@
 # Aptos P1: Omnichannel Inventory Reservation and Allocation
 
-This repository contains the first three implementation phases of the Aptos Intern Hiring Coding Assessment: PostgreSQL-backed inventory, durable reservation holds, and a checkout saga with mock payment, compensation, and reconciliation. Allocation optimization remains future work.
+This repository contains the first four implementation phases of the Aptos Intern Hiring Coding Assessment: PostgreSQL-backed inventory, durable reservation holds, checkout saga with mock payment and recovery, and bounded allocation optimization.
 
 ## Architecture and source of truth
 
@@ -12,7 +12,9 @@ This repository contains the first three implementation phases of the Aptos Inte
 
 ## Reservation lifecycle
 
-`POST /api/reservations/` commits a `PENDING` reservation, request lines, its stable `202 Accepted` response, a lifecycle audit record, and an outbox event in one transaction. The worker locks the reservation and candidate inventory rows, allocates all requested quantities across active nodes or rejects the whole request, writes movements/allocations, then activates the hold for exactly five minutes. The initial 202 response is replayed unchanged; clients poll the status URL for current state and allocations.
+`POST /api/reservations/` commits a `PENDING` reservation, request lines, its stable `202 Accepted` response, a lifecycle audit record, and an outbox event in one transaction. The worker plans against a PostgreSQL snapshot without locks, then locks only selected stock rows in deterministic order, revalidates capacities and active flags, and retries planning a bounded number of times if the snapshot is stale. Stock movements, allocations, persisted explanation, and the five-minute active hold commit together. The initial 202 response is replayed unchanged; clients poll the status URL for current state and allocations.
+
+The allocator minimizes shipment/node count first and summed Haversine distance second, with a nearest-node-per-SKU greedy baseline and bounded branch-and-bound search. It reports explored states, elapsed optimizer time, proof/termination status, and whether the returned assignment fell back to greedy. Distance is unavailable when customer or candidate node coordinates are missing; no distance is inferred in live requests. Search limits are `ALLOCATION_MAX_STATES` and `ALLOCATION_MAX_SECONDS` (defaults 50,000 and 0.1 seconds), with `ALLOCATION_COMMIT_RETRIES` defaulting to 3.
 
 Cancellation and expiry release every allocation atomically through the inventory service. Checkout atomically changes an unexpired `ACTIVE` reservation to `CHECKOUT_PENDING`, which is excluded from cancellation and expiry. A confirmed payment converts reserved units to sold units and creates an order. A confirmed decline releases held units and marks the reservation `COMPENSATED`. Unknown payment outcomes keep inventory reserved until reconciliation or manual review.
 
@@ -28,12 +30,13 @@ Successful payments confirm the existing reservation allocations and create one 
 
 - `GET /health/` — readiness check for PostgreSQL and Redis.
 - `GET /api/inventory/` and `GET /api/inventory/{id}/` — read stock; list can filter by `sku_code` and `fulfilment_node_code`.
-- `POST /api/reservations/` — asynchronous reservation creation. Requires `Idempotency-Key`; request fields are `customer_id`, `items[{sku_code, quantity}]`, and optional `fulfilment_preferences.node_ids`.
+- `POST /api/reservations/` — asynchronous reservation creation. Requires `Idempotency-Key`; request fields are `customer_id`, `items[{sku_code, quantity}]`, optional `fulfilment_preferences.node_ids`, and optional `customer_location:{latitude,longitude}` for Haversine distance scoring.
 - `GET /api/reservations/{id}/` — reservation state, requested quantities, node allocations, timestamps, and remaining seconds for an active hold.
 - `GET /api/reservations/` — paginated listing; supports `status`, `customer_id`, `created_after`, `created_before`, `ordering`, `page`, and `page_size`.
 - `POST /api/reservations/{id}/cancel/` — idempotent cancellation of an active reservation. Requires `Idempotency-Key`.
 - `POST /api/checkout/` — starts one checkout saga. Requires `Idempotency-Key` and matching `X-Client-ID`.
 - `GET /api/checkout/{checkout_id}/` — returns saga, payment, order, and failure status.
+- `GET /api/orders/{order_id}/allocation-explanation/` — persisted allocation reasoning, requiring the matching `X-Client-ID`.
 
 An accepted create response looks like:
 
@@ -98,6 +101,14 @@ docker compose exec backend-1 pytest -q tests/integration/test_replica_http.py
 
 The HTTP integration tests submit duplicate create/cancel requests and race checkout across both replicas, then inspect shared saga, reservation, and inventory state. PostgreSQL concurrency tests are skipped on SQLite; skipped tests do not verify row-lock safety.
 
+Run deterministic allocation benchmarks with:
+
+```powershell
+.\.venv\Scripts\python.exe harness\allocation_benchmarks\run_benchmarks.py
+```
+
+The fixed seed covers 25 synthetic cases across 1, 5, 10, 25, and 50 SKUs and five capacity distributions. Actual metrics are checked in at `harness/allocation_benchmarks/benchmark_results.json`; benchmark distances are synthetic inputs, not live route data.
+
 ## Project map
 
 ```text
@@ -108,4 +119,4 @@ docs/          Architecture, schema, consistency, failure, and API notes
 docker/        Backend and frontend container definitions
 ```
 
-Allocation optimization, production payment-provider integration, authentication, and operator tooling for manual review remain future work. The deterministic test provider is not a production payment integration.
+Production payment-provider integration, authentication, and operator tooling for manual review remain future work. The deterministic test provider is not a production payment integration.
