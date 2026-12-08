@@ -7,7 +7,7 @@
 >
 > **Latest full local run: 60 passed, 10 skipped.** The suite used SQLite. **PostgreSQL row-lock concurrency and live two-replica checks are still pending** because Docker Engine was unavailable, so cross-replica zero-overselling has not been verified.
 >
-> **L1 branch:** [`feature/l1-reservation-checkout`](https://github.com/Kvvvvvvvvv/Aptos-challenge-p1/tree/feature/l1-reservation-checkout). This update must be merged before it appears on `main`.
+> **L1 implementation branch:** [`feature/l1-reservation-checkout`](https://github.com/Kvvvvvvvvv/Aptos-challenge-p1/tree/feature/l1-reservation-checkout).
 
 ## Project Overview
 
