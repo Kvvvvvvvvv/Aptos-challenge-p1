@@ -8,4 +8,14 @@ app.config_from_object("django.conf:settings", namespace="CELERY")
 app.conf.broker_url = os.getenv("CELERY_BROKER_URL", "redis://redis:6379/0")
 app.conf.task_default_queue = "default"
 app.conf.task_queues = None  # Define named queues as task modules are introduced.
+app.conf.beat_schedule = {
+    "publish-database-outbox": {
+        "task": "apps.idempotency.tasks.dispatch_outbox_batch",
+        "schedule": 2.0,
+    },
+    "expire-due-reservations": {
+        "task": "apps.reservations.tasks.expire_due_reservations",
+        "schedule": 5.0,
+    },
+}
 app.autodiscover_tasks()

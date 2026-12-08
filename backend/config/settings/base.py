@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parents[2]
-SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "development-only-change-me")
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "")
 DEBUG = False
 ALLOWED_HOSTS = [host.strip() for host in os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1,backend").split(",") if host.strip()]
 
@@ -25,8 +25,8 @@ TEMPLATES = [{"BACKEND":"django.template.backends.django.DjangoTemplates", "DIRS
     "OPTIONS":{"context_processors":["django.template.context_processors.request", "django.contrib.auth.context_processors.auth", "django.contrib.messages.context_processors.messages"]}}]
 WSGI_APPLICATION = "config.wsgi.application"
 
-DATABASES = {"default": {"ENGINE":"django.db.backends.postgresql", "NAME":os.getenv("POSTGRES_DB", "aptos_inventory"),
-    "USER":os.getenv("POSTGRES_USER", "aptos"), "PASSWORD":os.getenv("POSTGRES_PASSWORD", ""),
+DATABASES = {"default": {"ENGINE":"django.db.backends.postgresql", "NAME":os.getenv("POSTGRES_DB", ""),
+    "USER":os.getenv("POSTGRES_USER", ""), "PASSWORD":os.getenv("POSTGRES_PASSWORD", ""),
     "HOST":os.getenv("POSTGRES_HOST", "postgres"), "PORT":os.getenv("POSTGRES_PORT", "5432"),
     "CONN_MAX_AGE":int(os.getenv("DB_CONN_MAX_AGE", "60"))}}
 

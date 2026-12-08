@@ -1,6 +1,6 @@
 # API design
 
-This is a proposed contract for the initial assessment API. JSON examples are illustrative schemas, not implemented serializers. All timestamps are ISO 8601 UTC strings. Quantities are positive integers. Money is represented as integer minor units plus an ISO 4217 currency code; never use floating-point money.
+Phase 1 implements inventory reads and reservation create/read from this contract. Checkout, order, payment, and allocation endpoints below remain proposed and are not implemented. All timestamps are ISO 8601 UTC strings. Quantities are positive integers. Money is represented as integer minor units plus an ISO 4217 currency code; never use floating-point money.
 
 ## Shared rules
 
