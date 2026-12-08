@@ -187,7 +187,10 @@ def test_checkout_success_confirms_stock_and_creates_one_order(active_reservatio
     assert saga.events.filter(event_type=CheckoutEvent.EventType.CHECKOUT_COMPLETED).count() == 1
     assert _run_saga(saga) == CheckoutSaga.State.COMPLETED
     assert CustomerOrder.objects.filter(saga=saga).count() == 1
+    assert Payment.objects.filter(saga=saga).count() == 1
+    assert provider.initiate_keys == [(payment.provider_idempotency_key, "25.00", "USD")]
     assert inventory.movements.filter(movement_type=InventoryMovement.MovementType.SALE).count() == 1
+    assert inventory.sold_qty + inventory.reserved_qty + inventory.available_qty == inventory.initial_qty
 
 
 def test_declined_payment_compensates_once_and_creates_no_order(active_reservation, monkeypatch):
@@ -208,6 +211,42 @@ def test_declined_payment_compensates_once_and_creates_no_order(active_reservati
     assert inventory.movements.filter(movement_type=InventoryMovement.MovementType.RELEASE).count() == 1
     assert inventory.movements.filter(operation_key__isnull=False).count() == 2
     assert not CustomerOrder.objects.filter(saga=saga).exists()
+    assert Payment.objects.filter(saga=saga).count() == 1
+    assert inventory.sold_qty + inventory.reserved_qty + inventory.available_qty == inventory.initial_qty
+
+
+def test_checkout_idempotency_key_cannot_be_reused_for_another_reservation(active_reservation):
+    reservation, inventory = active_reservation
+    first = _start_checkout(reservation, key="checkout-payload-conflict")
+    second_idem = IdempotencyRecord.objects.create(
+        client_id="checkout-customer",
+        idempotency_key=uuid4().hex,
+        method="POST",
+        request_path="/api/reservations/",
+        request_hash=uuid4().hex * 2,
+        expires_at=timezone.now() + timedelta(days=1),
+    )
+    second_reservation = Reservation.objects.create(
+        customer_id="checkout-customer", idempotency_record=second_idem
+    )
+    ReservationItem.objects.create(
+        reservation=second_reservation,
+        sku=reservation.items.get().sku,
+        requested_quantity=1,
+        unit_price_minor=1250,
+        currency="USD",
+    )
+    reserve_stock(second_reservation)
+
+    conflict = _start_checkout(second_reservation, key="checkout-payload-conflict")
+
+    assert first.status_code == 202
+    assert conflict.status_code == 409
+    assert conflict.data["error"]["code"] == "KEY_REUSED_WITH_DIFFERENT_REQUEST"
+    assert CheckoutSaga.objects.count() == 1
+    assert Payment.objects.count() == 1
+    inventory.refresh_from_db()
+    assert inventory.sold_qty + inventory.reserved_qty + inventory.available_qty == inventory.initial_qty
 
 
 def test_unknown_payment_keeps_inventory_held_until_reconciled(active_reservation, monkeypatch):
