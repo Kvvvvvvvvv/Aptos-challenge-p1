@@ -1,1 +1,115 @@
-"""Models for this domain will be added in a later implementation step."""
+"""Persisted cart reservations and their fulfilment-node stock allocations."""
+import uuid
+
+from django.db import models
+from django.db.models import Q
+
+
+class Reservation(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "Pending stock assignment"
+        ACTIVE = "ACTIVE", "Active cart hold"
+        CHECKOUT_PENDING = "CHECKOUT_PENDING", "Owned by checkout saga"
+        CONFIRMED = "CONFIRMED", "Confirmed sale"
+        CANCELLED = "CANCELLED", "Cancelled"
+        EXPIRED = "EXPIRED", "Expired"
+        COMPENSATED = "COMPENSATED", "Compensated"
+        REJECTED = "REJECTED", "Rejected"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    customer_ref = models.CharField(max_length=128, null=True, blank=True)
+    status = models.CharField(max_length=24, choices=Status.choices, default=Status.PENDING)
+    created_at = models.DateTimeField(auto_now_add=True)
+    held_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    expired_at = models.DateTimeField(null=True, blank=True)
+    idempotency_record = models.OneToOneField(
+        "idempotency.IdempotencyRecord",
+        on_delete=models.PROTECT,
+        related_name="reservation",
+    )
+
+    class Meta:
+        db_table = "reservation"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(
+                    status__in=[
+                        "PENDING", "ACTIVE", "CHECKOUT_PENDING", "CONFIRMED", "CANCELLED",
+                        "EXPIRED", "COMPENSATED", "REJECTED",
+                    ]
+                ),
+                name="reservation_status_valid",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status="PENDING", held_at__isnull=True, expires_at__isnull=True)
+                    | Q(status="REJECTED", held_at__isnull=True, expires_at__isnull=True)
+                    | (
+                        Q(status__in=["ACTIVE", "CHECKOUT_PENDING", "CONFIRMED", "CANCELLED", "EXPIRED", "COMPENSATED"])
+                        & Q(held_at__isnull=False, expires_at__isnull=False)
+                    )
+                ),
+                name="reservation_hold_timestamps_consistent",
+            ),
+            models.CheckConstraint(
+                condition=Q(expires_at__isnull=True) | Q(expires_at__gt=models.F("held_at")),
+                name="reservation_expiry_after_hold",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["status", "expires_at"], name="reservation_expiry_idx"),
+            models.Index(fields=["customer_ref", "created_at"], name="reservation_customer_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"Reservation {self.pk} ({self.status})"
+
+
+class ReservationItem(models.Model):
+    reservation = models.ForeignKey(Reservation, on_delete=models.PROTECT, related_name="items")
+    sku = models.ForeignKey("inventory.SKU", on_delete=models.PROTECT, related_name="reservation_items")
+    requested_qty = models.BigIntegerField()
+    unit_price_minor = models.BigIntegerField()
+    currency = models.CharField(max_length=3)
+
+    class Meta:
+        db_table = "reservation_item"
+        constraints = [
+            models.UniqueConstraint(fields=["reservation", "sku"], name="reservation_item_sku_unique"),
+            models.CheckConstraint(condition=Q(requested_qty__gt=0), name="reservation_item_qty_positive"),
+            models.CheckConstraint(
+                condition=Q(unit_price_minor__gte=0), name="reservation_item_price_nonnegative"
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.sku_id} x {self.requested_qty}"
+
+
+class ReservationItemAllocation(models.Model):
+    reservation_item = models.ForeignKey(
+        ReservationItem, on_delete=models.PROTECT, related_name="allocations"
+    )
+    inventory = models.ForeignKey(
+        "inventory.Inventory", on_delete=models.PROTECT, related_name="reservation_allocations"
+    )
+    quantity = models.BigIntegerField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "reservation_item_allocation"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["reservation_item", "inventory"], name="reservation_item_inventory_unique"
+            ),
+            models.CheckConstraint(condition=Q(quantity__gt=0), name="reservation_allocation_qty_positive"),
+        ]
+        indexes = [
+            models.Index(fields=["inventory", "reservation_item"], name="res_alloc_inventory_idx")
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.inventory_id}: {self.quantity}"
