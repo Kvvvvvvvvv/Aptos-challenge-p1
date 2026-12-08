@@ -21,6 +21,14 @@ docker/        Backend and frontend container definitions
 docker-compose.yml  Local PostgreSQL, Redis, two API replicas, workers, and frontend
 ```
 
+## Architecture documents
+
+- [System architecture](docs/architecture.md)
+- [PostgreSQL data model](docs/database-design.md)
+- [Consistency and concurrency model](docs/consistency-model.md)
+- [Failure handling and recovery](docs/failure-handling.md)
+- [API contracts](docs/api-design.md)
+
 ## Prerequisites
 
 Docker Desktop with Docker Compose v2. No local Python or Node installation is needed for the container workflow.
